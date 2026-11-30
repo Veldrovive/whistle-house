@@ -112,6 +112,9 @@ def _train_config(args, **overrides):
             "val_examples": args.val_examples,
             "patience": args.patience,
             "arch": args.arch,
+            "activation": args.activation,
+            "width": args.width,
+            "quant": args.quant,
             "augment": args.augment,
             "keep": args.keep,
             "classes": _classes(args.classes),
@@ -237,6 +240,7 @@ def cmd_warmstart(args) -> None:
             epochs=args.pretrain_epochs,
             patience=args.patience,
             wandb_group=args.name,
+            quant="",  # the pretrain is a float model; --quant applies to the fine-tune
         ),
         resume=args.resume,
     )
@@ -452,6 +456,31 @@ def main(argv: list[str] | None = None) -> None:
             "as stft_log) | harmonic_deep (harmonic with 10 blocks: 1.45 s of context instead "
             "of 0.73 s) | harmonic_long (12 blocks, 2.9 s of context, 0.37 s of lookahead "
             "instead of 0.14 s; trains on 4.5 s windows). Ignored with --init-from, which keeps the checkpoint's architecture",
+        )
+        p.add_argument(
+            "--activation",
+            default="gelu",
+            choices=["gelu", "relu", "hardswish"],
+            help="non-linearity of the blocks: gelu (every model so far) | relu | hardswish "
+            "(for a fixed-point port to a microcontroller, whose int8 runtimes have no GELU). "
+            "Ignored with --init-from",
+        )
+        p.add_argument(
+            "--width",
+            type=int,
+            default=0,
+            help="channels per block instead of the arch's own (0 = the arch's: 24 for the "
+            "harmonic ones); convolution cost goes with its square. Ignored with --init-from",
+        )
+        p.add_argument(
+            "--quant",
+            default="",
+            choices=["", "int8"],
+            help="int8: train the --init-from checkpoint as a fixed-point simulation of an "
+            "int8 microcontroller runtime (quantisation-aware training; every tensor and "
+            "weight rounded as ESP-DL does on an ESP32-P4). Epoch 0 is the checkpoint "
+            "quantised as it is; --epochs 0 does only that. The result runs in the ordinary "
+            "learned detector (torch backend)",
         )
         p.add_argument(
             "--classes",

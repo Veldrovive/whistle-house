@@ -377,6 +377,9 @@ export const api = {
     val_examples: number
     patience: number
     arch: string
+    activation: string // gelu | relu | hardswish (new models only)
+    width: number // channels per block; 0 = the arch's own (new models only)
+    quant: string // '' | 'int8': train the init checkpoint as an int8 simulation
     wandb_project?: string
   }) => req('POST', '/api/models/train', body),
   datasets: () => req<DatasetsInfo>('GET', '/api/datasets'),

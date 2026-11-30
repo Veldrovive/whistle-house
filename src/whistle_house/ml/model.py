@@ -71,6 +71,14 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from whistle_house.ml.quant import (
+    FakeQuant,
+    fold_batchnorm,
+    quant_bias,
+    quant_bits,
+    quant_weight,
+)
+
 # Multiples of a pitch candidate's frequency that the harmonic model looks at: harmonics 1-8 and
 # the midpoints between them (an equally spaced linear axis in units of the pitch), plus the
 # sub-harmonics 1/2 and 1/3, which are only filled when the candidate is itself a harmonic.
@@ -94,6 +102,14 @@ class WhistleNetConfig:
     harmonics: tuple[float, ...] = ()
     bins_per_octave: float = 0.0
     freq_context: bool = False  # per-block pooling over the whole frequency axis
+    # Non-linearity of every block (ACTIVATIONS). gelu is what every model up to 2026-11 has;
+    # relu / hardswish are for a fixed-point port (int8 runtimes for microcontrollers have no
+    # GELU: relu is free there, hardswish a table lookup).
+    activation: str = "gelu"
+    # Fixed-point simulation (ml/quant.py): "" = a float model; "int8" = every tensor and
+    # weight rounded as Espressif's ESP-DL would on an ESP32-P4. Such a model is trained from
+    # a float checkpoint (quantisation-aware) and runs in the ordinary detector.
+    quant: str = ""
 
     @property
     def receptive_field(self) -> int:
@@ -151,6 +167,9 @@ ARCHS: dict[str, dict] = {
 }
 
 
+ACTIVATIONS = {"gelu": F.gelu, "relu": F.relu, "hardswish": F.hardswish}
+
+
 def log_bins_per_octave(freqs: np.ndarray, tol: float = 1e-3) -> float:
     """Bins per octave of a log-spaced frequency axis; raises if the axis is not log-spaced."""
     steps = np.diff(np.log2(np.asarray(freqs, np.float64)))
@@ -191,9 +210,22 @@ class HarmonicStack(nn.Module):
 
 class _CausalBlock(nn.Module):
     def __init__(
-        self, cin: int, cout: int, kt: int, kf: int, dil: int, dil_f: int = 1, ctx: bool = False
+        self,
+        cin: int,
+        cout: int,
+        kt: int,
+        kf: int,
+        dil: int,
+        dil_f: int = 1,
+        ctx: bool = False,
+        act: str = "gelu",
+        bits: int = 0,
     ):
         super().__init__()
+        if act not in ACTIVATIONS:
+            raise ValueError(f"unknown activation {act!r}; choose from {sorted(ACTIVATIONS)}")
+        self.act = ACTIVATIONS[act]
+        self.bits = bits
         self.pad_t = (kt - 1) * dil
         self.pad_f = (kf // 2) * dil_f
         self.conv = nn.Conv2d(cin, cout, (kt, kf), dilation=(dil, dil_f))
@@ -205,14 +237,59 @@ class _CausalBlock(nn.Module):
         if self.ctx is not None:
             nn.init.zeros_(self.ctx.weight)
             nn.init.zeros_(self.ctx.bias)
+        # Fixed-point simulation: one grid per tensor of the integer graph (ml/quant.py).
+        # "pre" = the convolution output before a table-lookup activation (ReLU is fused into
+        # the convolution and needs none). ``src`` = the grid the block's input is on (set by
+        # WhistleNet; in a tuple so it is a reference, not a second registration).
+        self.q = None
+        self.src: tuple[FakeQuant, ...] = ()
+        if bits:
+            names = ["act", "out"] + (["pre"] if act != "relu" else [])
+            names += ["mean", "pool", "ctx", "mid"] if ctx else []
+            names += ["skip"] if cin != cout else []
+            self.q = nn.ModuleDict({k: FakeQuant(bits) for k in names})
 
     def _body(self, padded: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """padded: x with ``pad_t`` earlier frames in front; returns one output per frame of x."""
-        y = F.gelu(self.norm(self.conv(F.pad(padded, (self.pad_f, self.pad_f, 0, 0)))))
+        if self.q is not None:
+            return self._body_fixed(padded, x)
+        y = self.act(self.norm(self.conv(F.pad(padded, (self.pad_f, self.pad_f, 0, 0)))))
         if self.ctx is not None:
             pooled = torch.cat([y.mean(-1), y.amax(-1)], dim=1)  # (B, 2C, T)
             y = y + self.ctx(pooled).unsqueeze(-1)
         return y + self.skip(x)
+
+    def _body_fixed(self, padded: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """``_body`` as the integer graph computes it: batch norm folded into the weights,
+        weights and every tensor on their grids (x and padded already are: they are the
+        previous block's output)."""
+        q, bits = self.q, self.bits
+        (src,) = self.src
+        w, b = fold_batchnorm(self.conv, self.norm)
+        y = F.conv2d(
+            F.pad(padded, (self.pad_f, self.pad_f, 0, 0)),
+            quant_weight(w, bits),
+            quant_bias(b, w, src, bits),
+            dilation=self.conv.dilation,
+        )
+        if "pre" in q:
+            y = q["pre"](y)
+        y = q["act"](self.act(y))
+        if self.ctx is not None:
+            pooled = q["pool"](torch.cat([q["mean"](y.mean(-1)), y.amax(-1)], dim=1))
+            cw = self.ctx.weight
+            c = F.conv1d(
+                pooled, quant_weight(cw, bits), quant_bias(self.ctx.bias, cw, q["pool"], bits)
+            )
+            y = q["mid"].add(y, q["ctx"](c).unsqueeze(-1))
+        if "skip" in q:
+            sw = self.skip.weight
+            skip = q["skip"](
+                F.conv2d(x, quant_weight(sw, bits), quant_bias(self.skip.bias, sw, src, bits))
+            )
+        else:
+            skip = x
+        return q["out"].add(y, skip)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:  # x: (B, C, T, F)
         return self._body(F.pad(x, (0, 0, self.pad_t, 0)), x)
@@ -233,12 +310,25 @@ class WhistleNet(nn.Module):
         self.stack = (
             HarmonicStack(cfg.n_bins, cfg.bins_per_octave, cfg.harmonics) if cfg.harmonics else None
         )
+        bits = quant_bits(cfg.quant)
         blocks, cin = [], len(cfg.harmonics) or 1
         dil_f = cfg.dilations_f or (1,) * len(cfg.dilations)
         if len(dil_f) != len(cfg.dilations):
             raise ValueError("dilations_f must be empty or match dilations in length")
         for d, df in zip(cfg.dilations, dil_f, strict=True):
-            blocks.append(_CausalBlock(cin, c, cfg.kernel_t, cfg.kernel_f, d, df, cfg.freq_context))
+            blocks.append(
+                _CausalBlock(
+                    cin,
+                    c,
+                    cfg.kernel_t,
+                    cfg.kernel_f,
+                    d,
+                    df,
+                    cfg.freq_context,
+                    cfg.activation,
+                    bits,
+                )
+            )
             cin = c
         self.blocks = nn.Sequential(*blocks)
         self.salience = nn.Conv2d(c, k, 1)
@@ -246,6 +336,15 @@ class WhistleNet(nn.Module):
         if len(set(cfg.aux)) != len(cfg.aux) or set(cfg.aux) & set(cfg.classes):
             raise ValueError("aux must be distinct names that are not classes")
         self.aux = nn.Linear(2 * c, len(cfg.aux)) if cfg.aux else None
+        # Fixed-point simulation: the grids of the model's input and of the heads' tensors.
+        self.q = None
+        if bits:
+            names = ["in", "sal", "mean", "pool", "pres"] + (["aux"] if cfg.aux else [])
+            self.q = nn.ModuleDict({k: FakeQuant(bits) for k in names})
+            src = self.q["in"]
+            for blk in self.blocks:
+                blk.src = (src,)
+                src = blk.q["out"]
 
     @property
     def receptive_field(self) -> int:
@@ -261,9 +360,29 @@ class WhistleNet(nn.Module):
         return pres[:, la:], sal[:, la:]
 
     def _embed(self, x: torch.Tensor) -> torch.Tensor:  # (B, T, F) -> (B, C_in, T, F)
-        return self.stack(x) if self.stack is not None else x.unsqueeze(1)
+        h = self.stack(x) if self.stack is not None else x.unsqueeze(1)
+        return h if self.q is None else self.q["in"](h)
+
+    def _heads_fixed(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """``_heads`` as the integer graph computes it (ml/quant.py)."""
+        q, bits = self.q, quant_bits(self.cfg.quant)
+
+        def layer(fn, lin, x, src):  # a Conv / Gemm with its weight and bias on their grids
+            return fn(
+                x, quant_weight(lin.weight, bits), quant_bias(lin.bias, lin.weight, src, bits)
+            )
+
+        sal = q["sal"](layer(F.conv2d, self.salience, h, self.blocks[-1].q["out"]))
+        pooled = q["pool"](torch.cat([q["mean"](h.mean(-1)), h.amax(-1)], dim=1)).transpose(1, 2)
+        pres = q["pres"](layer(F.linear, self.presence, pooled, q["pool"]))
+        if self.aux is not None:
+            aux = layer(F.linear, self.aux, pooled, q["pool"])
+            pres = torch.cat([pres, q["aux"](aux)], dim=-1)
+        return pres, sal.permute(0, 2, 1, 3)
 
     def _heads(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.q is not None:
+            return self._heads_fixed(h)
         sal = self.salience(h).permute(0, 2, 1, 3)  # (B, T, K, F)
         pooled = torch.cat([h.mean(-1), h.amax(-1)], dim=1).transpose(1, 2)  # (B, T, 2C)
         pres = self.presence(pooled)  # (B, T, K)
@@ -343,6 +462,21 @@ def add_aux(model: WhistleNet, aux: tuple[str, ...]) -> WhistleNet:
         raise ValueError(f"the checkpoint already has aux outputs {model.cfg.aux}, not {aux}")
     new = WhistleNet(replace(model.cfg, aux=tuple(aux)))
     missing, unexpected = new.load_state_dict(model.state_dict(), strict=False)
-    if unexpected or any(not k.startswith("aux.") for k in missing):
+    if unexpected or any(not k.startswith(("aux.", "q.aux.")) for k in missing):
         raise RuntimeError(f"add_aux: state mismatch ({missing}, {unexpected})")
+    return new.train(model.training)
+
+
+def add_quant(model: WhistleNet, quant: str) -> WhistleNet:
+    """The same network as a fixed-point simulation (``cfg.quant``; ml/quant.py): every weight
+    is kept, the grids are new and unset, so until ``quant.calibrate`` (or training) has set
+    them only the weights are rounded."""
+    if model.cfg.quant == quant:
+        return model
+    if model.cfg.quant:
+        raise ValueError(f"the checkpoint is already quantised ({model.cfg.quant}), not {quant}")
+    new = WhistleNet(replace(model.cfg, quant=quant))
+    missing, unexpected = new.load_state_dict(model.state_dict(), strict=False)
+    if unexpected or any(".q." not in k and not k.startswith("q.") for k in missing):
+        raise RuntimeError(f"add_quant: state mismatch ({missing}, {unexpected})")
     return new.train(model.training)

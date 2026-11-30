@@ -48,6 +48,8 @@ deploy/whistle-house.service  systemd unit that runs `serve` on the Pi (see "Run
 notebook/            lab notebook: one dated markdown file per training run / experiment
                      (machine, command, trade-offs, results); committed. scripts/<date>-<topic>/
                      holds the one-off measurement scripts an entry's numbers came from
+reports/             research reports (2026-11-28: turning this into a product, hardware plan);
+research_notes/      the sourced notes behind each report, one folder per report
 pyproject.toml       python package (uv). extras: ml (torch), wandb (training machine only).
                      dev group: pytest, ruff, librosa
 mise.toml            node version for the manager (managed by mise)
@@ -109,6 +111,9 @@ src/whistle_house/
                      runtime behind the learned detector's `onnx` backend),
                      inspect.py + inspect_page.html (layer-by-layer report of a whistle + hum
                      checkpoint on the recordings, see "Model report" below)
+                     quant.py (fixed-point simulation: a model with `quant: int8` rounds every
+                     tensor, weight and bias as ESP-DL does on an ESP32-P4; checked against
+                     Espressif's esp-ppq; see "Fixed-point port")
   outputs/           output types (log, webhook, home_assistant_event) + OutputStore (data/outputs.json)
   server/            app.py (FastAPI /api + /ws/live, serves manager/dist), engine.py (LiveEngine;
                      its watchdog reopens the mic after an error or 10 s without audio)
@@ -130,7 +135,9 @@ tests/               pytest: transform parity (v1 + librosa), pipeline, tunes, n
                      ONNX export == torch + thread limit (test_onnx.py),
                      mic watchdog (test_engine_watchdog.py), adaptive_gate (test_adaptive_gate.py),
                      speech output + speech hold (test_speech_head.py),
-                     room backgrounds + gated training examples (test_gate_augment.py)
+                     room backgrounds + gated training examples (test_gate_augment.py),
+                     fixed-point simulation, activation / width options (test_quant.py;
+                     fixtures/esp_ppq_tiny.pt = a small model as esp-ppq quantised it)
 .env.example         settings template; copy to .env (gitignored)
 data/                runtime data, gitignored (recordings, models, tunes, outputs, pipelines,
                      reports/<model>/ = model reports)
@@ -161,6 +168,10 @@ uv run whistle-house train-detector ... --augment room-gate   # (fine-tune: room
                                                # a model used behind spectral_gate / adaptive_gate
 uv run whistle-house train-detector ... --aux speech   # + a speech output (presence only); the
                                                # learned detector's speech_hold_s uses it
+uv run whistle-house train-detector ... --activation relu --width 16   # a new model for a
+                                               # fixed-point port: no GELU, fewer channels
+uv run whistle-house train-detector ... --init-from <float model> --quant int8   # train it as
+                                               # an int8 simulation (--epochs 0: only quantise it)
 uv run whistle-house train-detector ... --resume   # same command again: continue a crashed run
 uv run whistle-house train-detector ... --wandb-project whistle-house   # + Weights & Biases
 uv run whistle-house datasets list             # external datasets + status
@@ -710,6 +721,79 @@ with no tunes) per 4096-sample chunk = 93 ms of audio, synthetic test audio, med
   with the speech hold 15.8 / 18.5 (worst 32.5), so the gate and the speech output cost
   about 1 ms per chunk, 17% of a core in all. The `serve` process with that pipeline and
   one Live page open: 26% of a core over 30 s, 214 MB resident.
+
+## Fixed-point port (int8 on a microcontroller)
+
+Started 2026-11-28 (report `reports/Whistle House product hardware plan.md`, notebook
+`2026-11-28-fixed-point.md`). The product plan is an int8 port to an ESP32-P4 running
+Espressif's ESP-DL; the question a port stands or falls on is whether the model keeps its
+speech rejection in int8. Nothing here runs on a microcontroller yet: it is a simulation.
+
+* **Workload** (`research_notes/.../size_workload.py`): `harmonic_long` is 8.94 M
+  multiply-accumulates per frame, 0.77 G per second, 99% of it in the twelve 3x3
+  convolutions; its streaming state is 3.44 MB in float32, 0.86 MB in int8. `--width 16`
+  costs 44% of that.
+* **`WhistleNetConfig.activation`** (`gelu` default | `relu` | `hardswish`; `--activation`)
+  and **`TrainConfig.width`** (`--width`, channels per block, 0 = the arch's) are for new
+  models; a fine-tune keeps the checkpoint's. ESP-DL fuses ReLU into the convolution; every
+  other activation, GELU included, is a 256-entry table there, so the GELU models can be
+  ported too.
+* **`WhistleNetConfig.quant = "int8"`** (`ml/quant.py`) makes the model compute what the
+  integer runtime would, in float: symmetric grids with power-of-two steps, one per tensor
+  (`FakeQuant`), weights per output channel with the batch norm folded in, biases at
+  input step x weight step, round half to even, saturating adds whose inputs are first
+  brought to the output's grid. The module
+  docstring lists what follows ESP-DL and what is not simulated. Such a checkpoint loads and
+  runs in the `learned` detector like any other (torch backend; streaming == offline holds,
+  tested), so recordings are scored with the usual scripts. `export-onnx` and
+  `inspect-model` have not been tried on one.
+* **Training it:** `--quant int8 --init-from <float checkpoint>` (`add_quant`). The grids are
+  set from 50 training batches, epoch 0 is therefore the checkpoint quantised as it is, and
+  training continues with the rounding in the forward pass (gradients straight through,
+  batch-norm statistics frozen, grids following the activations slowly). `--epochs 0` only
+  quantises. Starting from scratch with `--quant` is refused.
+* **Result (2026-11-28, simulation only): the model survives int8.** Twelve models scored
+  on the recordings: GELU (the deployed `humnet-long-gate-ft`), ReLU, ReLU with 16 channels
+  and HardSwish, each in float, quantised as it is (`-ptq`) and trained through the rounding
+  (`-q8`). Quantised as it is, every one keeps hums, whistles, tune clips and the speech
+  output within a point or two, and behind the gate with the 1 s hold the owner's speech
+  gives 0-1 hum events in 6.5 min, float or int8. The deployed model's cost: without the
+  hold 0.77 -> 1.99 hum events a minute on his speech, and one of three whistled tune clips
+  lost. Quantisation-aware training (from the pretrain, or a short pass from the float
+  model) gave nothing over that: **quantise the finished float model.** The loss is the
+  activation rounding added up over the blocks, not the weights and not one tensor, so one
+  int16 layer would not fix it; 16-bit activations everywhere (`w8a16`) would. GELU can
+  stay (a table in ESP-DL); HardSwish is as good, ReLU a little worse. 16 channels hold up
+  on the Fifine but give about twice the false hum events on MUSAN music. One seed each,
+  small test sets, no real conversation, nothing on hardware. Models are on lgn9
+  (`humnet-long-{relu,relu16,hsw}-{pretrain,ft,ft-ptq,q8}`, `humnet-long-gate-ft-ptq`).
+* **Checked against Espressif's quantiser, esp-ppq 1.3.15 (2026-11-29, notebook
+  `2026-11-29-esp-ppq.md`, scripts in `notebook/scripts/2026-11-29-esp-ppq/`).** esp-ppq
+  quantised the deployed model for the P4 and wrote the `.espdl` file (about 0.17 MB of
+  model) without changes to the model; GELU goes in as the ONNX `Gelu` operator (opset 20).
+  *Arithmetic:* with esp-ppq's exponents on the grids (`quant.set_exponents`) the
+  simulation gives the same integer code as esp-ppq's simulator for every value of every
+  tensor (`quant.trace`; 0 of 133 million differ), once biases are rounded as esp-ppq
+  rounds them, which `ml/quant.py` now does. `tests/fixtures/esp_ppq_tiny.pt` pins that.
+  A "share of codes that differ" other than 0 says nothing: the float-bias version
+  differed in 45% of the codes and was equally close to the float model. *Layout:* esp-ppq
+  has fewer free steps (a block's `ctx`, `mid`, `skip` take the block output's step, the
+  pooled mean the Concat's); the simulation's own calibration leaves them free, so a
+  `--quant int8` checkpoint is not a file esp-ppq would write. To score what the chip
+  would run: quantise in esp-ppq, load its exponents (`compare.py --save`), score that
+  checkpoint. *Calibration:* **use `calib_algorithm = "mse"`, not esp-ppq's default
+  (`kl`).** `kl` and `percentile` cut the model's input at +-4 and lose a quarter of the
+  MLEnd whistle frames (51-54% against 71%); `mse` matches the float model on the
+  recordings (the owner's speech behind the gate: 0.77 hum events a minute, as float,
+  none with the 1 s hold; hums 90.6% against 91.6%; MLEnd whistles 71%). 16-bit
+  activations (`w8a16`) cut the remaining logit error to a quarter. Scoring the same
+  exponents twice with that 2^-12-of-a-step difference in the biases moved the hum events
+  on the owner's speech by up to 0.3 a minute and a whistled tune clip in or out: int8
+  variants closer than that are not told apart by this set. Not resolved: esp-ppq's
+  automatic streaming export runs but wires each skip connection to the cached window
+  (needs a hand-written `streaming_table` and a check in the runtime); the harmonic stack
+  is not in the exported graph. esp-ppq lives in its own venv on lgn9
+  (`scratch/espdl/venv`), never in the project's.
 
 ## Model report (`inspect-model`)
 

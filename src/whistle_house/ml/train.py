@@ -71,11 +71,13 @@ from whistle_house.ml.model import (
     WhistleNet,
     WhistleNetConfig,
     add_aux,
+    add_quant,
     config_from_dict,
     load_checkpoint,
     log_bins_per_octave,
     save_checkpoint,
 )
+from whistle_house.ml.quant import calibrate
 from whistle_house.ml.tracking import Tracker
 from whistle_house.pipeline import Frontend, PipelineSpec
 from whistle_house.settings import Paths, external_root
@@ -96,6 +98,18 @@ class TrainConfig:
     # ml/model.ARCHS: small (Pi model) | large (reference, with lookahead) | harmonic (whistle +
     # hum, needs a log-frequency front end)
     arch: str = "small"
+    # Changes to the arch for a model meant for a fixed-point port (both ignored with
+    # init_from, which keeps the checkpoint's architecture): the blocks' non-linearity
+    # (ml/model.ACTIVATIONS: gelu | relu | hardswish) and the number of channels (0 = the
+    # arch's own; convolution cost goes with its square).
+    activation: str = "gelu"
+    width: int = 0
+    # Fixed-point simulation (ml/quant.py): "int8" trains the init checkpoint with every
+    # tensor and weight rounded as an int8 runtime would (quantisation-aware training; needs
+    # init_from, batch-norm statistics stay frozen). The grids are set from 50 training
+    # batches first, so epoch 0 is the checkpoint quantised as it is, and ``epochs=0`` only
+    # does that (post-training quantisation). "" keeps what the init checkpoint is.
+    quant: str = ""
     # sounds to detect (data/training.CLASSES); empty = the arch's own (whistle, or whistle+hum)
     classes: list[str] = field(default_factory=list)
     # presence-only outputs to add (data/training.AUX_CLASSES: speech); empty = none, or the
@@ -119,6 +133,15 @@ class TrainConfig:
     wandb_project: str | None = None  # log to this Weights & Biases project (ml/tracking.py)
     wandb_group: str | None = None  # wandb group (warmstart: pretrain + fine-tune together)
     log_every: int = 10  # wandb: log the training loss every this many steps
+
+
+def _arch_settings(cfg: TrainConfig) -> dict:
+    """``WhistleNetConfig`` fields of a new model: the arch, with the run's own activation and
+    width laid over it."""
+    arch = {"channels": cfg.channels, **ARCHS[cfg.arch], "activation": cfg.activation}
+    if cfg.width:
+        arch["channels"] = cfg.width
+    return arch
 
 
 def _window_seconds(
@@ -260,6 +283,7 @@ def _resolve_checkpoint(ref: str, paths: Paths) -> Path:
 
 
 # TrainConfig fields that may differ when a run is resumed (they don't change what is learned)
+_CALIBRATION_BATCHES = 50  # training batches that set a quantised model's grids
 _RESUME_FREE = {"device", "workers", "patience", "wandb_project", "wandb_group", "log_every"}
 
 
@@ -337,18 +361,21 @@ def train(
             if cfg.aux:  # ... and may add presence-only ones to a checkpoint without any
                 init = (init[0], add_aux(init[1], tuple(cfg.aux)), init[2])
             aux = tuple(init[1].cfg.aux)
+            if cfg.quant:  # ... and becomes a fixed-point simulation (grids set below)
+                init = (init[0], add_quant(init[1], cfg.quant), init[2])
         else:
+            if cfg.quant:
+                raise ValueError(
+                    "quant needs init_from: quantisation-aware training starts from a "
+                    "trained float checkpoint"
+                )
             if cfg.arch not in ARCHS:
                 raise ValueError(f"unknown arch {cfg.arch!r}; choose from {sorted(ARCHS)}")
             classes = tuple(cfg.classes) or tuple(ARCHS[cfg.arch].get("classes", ("whistle",)))
             aux = tuple(cfg.aux)
         status["classes"] = list(classes)
         status["aux"] = list(aux)
-        net_cfg = (
-            init[1].cfg
-            if init is not None
-            else WhistleNetConfig(**{"channels": cfg.channels, **ARCHS[cfg.arch]})
-        )
+        net_cfg = init[1].cfg if init is not None else WhistleNetConfig(**_arch_settings(cfg))
         gcfg = config_for_mix(cfg.mix, classes, cfg.augment, aux=aux)
         window_s = _window_seconds(net_cfg, spec, paths.root, gcfg.window_s)
         gcfg = replace(gcfg, window_s=window_s)
@@ -429,7 +456,7 @@ def train(
         else:
             xs, _ = gen.batch(np.random.default_rng(cfg.seed), 16)
             norm = (float(xs.mean()), float(xs.std() + 1e-6))
-            arch = {"channels": cfg.channels, **ARCHS[cfg.arch], "classes": classes, "aux": aux}
+            arch = {**_arch_settings(cfg), "classes": classes, "aux": aux}
             if arch.get("harmonics"):  # harmonic input: multiples are bin shifts on a log axis
                 arch["bins_per_octave"] = log_bins_per_octave(freqs)
             model = WhistleNet(WhistleNetConfig(n_bins=len(freqs), **arch))
@@ -453,7 +480,7 @@ def train(
 
         opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=1e-4)
         sched = torch.optim.lr_scheduler.OneCycleLR(
-            opt, max_lr=cfg.lr, total_steps=cfg.epochs * cfg.steps_per_epoch
+            opt, max_lr=cfg.lr, total_steps=max(1, cfg.epochs * cfg.steps_per_epoch)
         )
         best, stale = -1.0, 0
         if rs is not None:
@@ -531,7 +558,19 @@ def train(
             save_model(metrics)
             return True
 
+        if cfg.quant and rs is None and not model.q["in"].ready:
+            # set every tensor's grid from training batches before anything is measured
+            calibrate(
+                model,
+                (
+                    torch.from_numpy((next(batches)[0].numpy() - norm[0]) / norm[1]).float().to(dev)
+                    for _ in range(_CALIBRATION_BATCHES)
+                ),
+            )
+            model.train()
+            log.info("%s: grids set from %d batches", cfg.quant, _CALIBRATION_BATCHES)
         if cfg.init_from and rs is None:  # baseline: the checkpoint we start from, untouched
+            # (with quant: quantised as it is, i.e. post-training quantisation)
             metrics = validate()
             metrics.update(epoch=0, loss=None, seconds=0.0)
             status["history"].append(metrics)

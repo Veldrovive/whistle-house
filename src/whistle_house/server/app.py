@@ -88,6 +88,11 @@ class TrainBody(BaseModel):
     val_examples: int = 64  # size of the fixed validation set
     patience: int = 0  # stop after N validations without a better val F1 (0 = never)
     arch: str = "small"  # ml/model.ARCHS; ignored when fine-tuning (init_from)
+    # for a fixed-point port (ml/quant.py): the blocks' non-linearity and channel count of a
+    # new model (0 = the arch's own), and "int8" = train the init checkpoint quantised
+    activation: str = "gelu"
+    width: int = 0
+    quant: str = ""
     wandb_project: str | None = None  # log to this Weights & Biases project (wandb extra)
 
 
@@ -685,6 +690,12 @@ def create_app(
             str(body.patience),
             "--arch",
             body.arch,
+            "--activation",
+            body.activation,
+            "--width",
+            str(body.width),
+            "--quant",
+            body.quant,
         ]
         if body.external:
             cmd += ["--external", ",".join(body.external)]
@@ -747,6 +758,12 @@ def create_app(
             str(c["patience"]),
             "--arch",
             c.get("arch", "small"),
+            "--activation",
+            c.get("activation", "gelu"),
+            "--width",
+            str(c.get("width", 0)),
+            "--quant",
+            c.get("quant", ""),
             "--device",
             c.get("device", "auto"),
         ]

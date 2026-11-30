@@ -159,6 +159,9 @@ export function Models() {
     val_examples: 64,
     patience: 0,
     arch: 'small',
+    activation: 'gelu',
+    width: 0,
+    quant: '',
     wandb_project: '',
   })
   const prepared = datasets.data?.datasets.filter((d) => d.prepared) ?? []
@@ -258,6 +261,32 @@ export function Models() {
               <option>harmonic_long</option>
             </select>
           </label>
+          <label title="Non-linearity of the model's blocks. gelu: every model so far. relu / hardswish: for a fixed-point port to a microcontroller, whose int8 runtimes have no GELU (relu is free there, hardswish a table lookup). Ignored when fine-tuning (the checkpoint's is kept).">
+            activation{' '}
+            <select value={form.activation} onChange={(e) => setForm({ ...form, activation: e.target.value })} disabled={!!form.init_from}>
+              <option>gelu</option>
+              <option>relu</option>
+              <option>hardswish</option>
+            </select>
+          </label>
+          <label title="Channels per block instead of the model's own (0 = its own: 24 for the harmonic models). Convolution cost goes with the square: 16 channels cost 44% of 24. Ignored when fine-tuning.">
+            width{' '}
+            <input
+              type="number"
+              min={0}
+              style={{ width: 50 }}
+              value={form.width}
+              disabled={!!form.init_from}
+              onChange={(e) => setForm({ ...form, width: +e.target.value })}
+            />
+          </label>
+          <label title="int8: train the 'fine-tune from' checkpoint as a fixed-point simulation of an int8 microcontroller runtime (quantisation-aware training: every tensor and weight rounded as ESP-DL does on an ESP32-P4). The first validation (epoch 0) is the checkpoint quantised as it is; 0 epochs does only that. The result runs in the learned detector like any model (torch backend), so it can be tried on recordings before any firmware exists. Needs a checkpoint to start from.">
+            fixed point{' '}
+            <select value={form.quant} onChange={(e) => setForm({ ...form, quant: e.target.value })} disabled={!form.init_from}>
+              <option value="">off (float)</option>
+              <option>int8</option>
+            </select>
+          </label>
           <label title="Also log metrics to this Weights & Biases project (needs `uv sync --extra wandb` and `wandb login` on the machine running the server). Empty = off.">
             wandb project{' '}
             <input
@@ -304,6 +333,7 @@ export function Models() {
                     init_from: form.init_from || undefined,
                     wandb_project: form.wandb_project || undefined,
                     aux: form.speech_head ? ['speech'] : [],
+                    quant: form.init_from ? form.quant : '',
                   }),
                 )
                 .then(models.reload)

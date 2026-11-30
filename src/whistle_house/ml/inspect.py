@@ -114,7 +114,7 @@ def _internals(model: WhistleNet, x: np.ndarray) -> dict:
         h, blocks, ctxs = stack, [], []
         for blk in model.blocks:
             padded = F.pad(h, (0, 0, blk.pad_t, 0))
-            y = F.gelu(blk.norm(blk.conv(F.pad(padded, (blk.pad_f, blk.pad_f, 0, 0)))))
+            y = blk.act(blk.norm(blk.conv(F.pad(padded, (blk.pad_f, blk.pad_f, 0, 0)))))
             c = torch.zeros_like(y)
             if blk.ctx is not None:
                 c = blk.ctx(torch.cat([y.mean(-1), y.amax(-1)], dim=1)).unsqueeze(-1).expand_as(y)
