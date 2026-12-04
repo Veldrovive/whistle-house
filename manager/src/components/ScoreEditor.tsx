@@ -6,7 +6,10 @@ import {
   NOTE_VALUES,
   barLines,
   clampStep,
+  midiName,
+  movedTo,
   nearestLetter,
+  notePitches,
   noteValue,
   pitchName,
   playScore,
@@ -14,6 +17,7 @@ import {
   stepToMidi,
   totalBeats,
   vexKey,
+  withPitches,
 } from '../lib/score'
 
 const PAPER_INK = '#1d1f24'
@@ -21,6 +25,7 @@ const SELECTED = '#1a6fd6'
 const PLAYING = '#12915a'
 const HIT_PX = 15 // how close (horizontally) a click must be to a note to pick it
 const E4_STEP = 30 // staff position of the bottom line of the treble staff
+const MAX_CHORD = 6 // pitches in one note
 
 type Layout = {
   xs: number[] // x of each note's head centre
@@ -29,7 +34,8 @@ type Layout = {
 }
 
 /** Sheet-music editor for a tune: click the staff to add notes, drag or use the arrow keys
- *  to change them, and play the result. The staff is drawn by VexFlow. */
+ *  to change them, Shift+click to stack a chord, and play the result. The staff is drawn by
+ *  VexFlow. */
 export function ScoreEditor({ score, onChange }: { score: Score; onChange: (s: Score) => void }) {
   const paper = useRef<HTMLDivElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
@@ -84,7 +90,7 @@ export function ScoreEditor({ score, onChange }: { score: Score; onChange: (s: S
     const staveNotes = notes.map((n, i) => {
       const v = noteValue(n.beats)
       const sn = new StaveNote({
-        keys: [n.pitch === null ? 'b/4' : vexKey(n)],
+        keys: n.pitch === null ? ['b/4'] : notePitches(n).map((p) => vexKey({ ...n, pitch: p })),
         duration: v.vex + (n.pitch === null ? 'r' : ''),
         dots: v.dotted ? 1 : 0,
         autoStem: true,
@@ -150,6 +156,28 @@ export function ScoreEditor({ score, onChange }: { score: Score; onChange: (s: S
     edit(next, next.length ? Math.min(i, next.length - 1) : null)
   }
   const sel = selected !== null ? notes[selected] : undefined
+  const replace = (i: number, note: ScoreNote) => edit(notes.map((n, j) => (j === i ? note : n)), i)
+  /** Move the note (all of a chord together) so that its main pitch is `to`. */
+  const move = (i: number, to: number, flat?: boolean) => replace(i, movedTo(notes[i], to, flat))
+  /** Chord: add a pitch to the note, or take away the one written at that staff position. */
+  const toggleTone = (i: number, midi: number) => {
+    const n = notes[i]
+    if (n.pitch === null) return
+    const all = notePitches(n)
+    const step = (p: number, flat = n.flat) => staffStep({ pitch: p, beats: 1, flat })
+    const there = all.find((p) => step(p) === step(midi, false))
+    if (there !== undefined) {
+      if (all.length > 1) replace(i, withPitches(n, all.filter((p) => p !== there)))
+    } else if (all.length < MAX_CHORD) replace(i, withPitches(n, [...all, midi]))
+  }
+  /** Chord: raise or lower one of the note's pitches a semitone. */
+  const nudgeTone = (i: number, pitch: number, by: number) => {
+    const n = notes[i]
+    const all = notePitches(n)
+    if (all.includes(pitch + by)) return
+    const moved = withPitches({ ...n, pitch: n.pitch === pitch ? pitch + by : n.pitch }, all.map((p) => (p === pitch ? p + by : p)))
+    replace(i, { ...moved, flat: by < 0 })
+  }
   const setLength = (base: number, dotted: boolean) => {
     setValue({ base, dotted })
     if (selected !== null) change(selected, { beats: base * (dotted ? 1.5 : 1) })
@@ -181,7 +209,10 @@ export function ScoreEditor({ score, onChange }: { score: Score; onChange: (s: S
     const at = locate(ev)
     if (!at) return
     ;(ev.currentTarget as HTMLElement).focus()
-    if (at.near >= 0) {
+    const chordOn = at.near >= 0 ? at.near : selected
+    if (ev.shiftKey && chordOn !== null && notes[chordOn]?.pitch != null) {
+      toggleTone(chordOn, stepToMidi(at.step))
+    } else if (at.near >= 0) {
       setSelected(at.near)
       const n = notes[at.near]
       setValue(noteValue(n.beats))
@@ -199,7 +230,7 @@ export function ScoreEditor({ score, onChange }: { score: Score; onChange: (s: S
     if (!at) return
     if (drag.current !== null) {
       const n = notes[drag.current]
-      if (n && n.pitch !== null && staffStep(n) !== at.step) change(drag.current, { pitch: stepToMidi(at.step), flat: false })
+      if (n && n.pitch !== null && staffStep(n) !== at.step) move(drag.current, stepToMidi(at.step), false)
     } else {
       setGhost(at.near < 0 && at.inStaff ? { x: at.x, y: at.y } : null)
     }
@@ -211,7 +242,13 @@ export function ScoreEditor({ score, onChange }: { score: Score; onChange: (s: S
     const lower = k.toLowerCase()
     let handled = true
     if (!ev.metaKey && !ev.ctrlKey && 'abcdefg'.includes(lower) && lower.length === 1) {
-      insert({ pitch: nearestLetter(lower, lastPitch()), beats })
+      // Shift + letter stacks it on the selected note: the nearest one above its top pitch
+      if (ev.shiftKey && selected !== null && sel && sel.pitch !== null) {
+        const top = Math.max(...notePitches(sel))
+        let add = nearestLetter(lower, top + 6)
+        if (add <= top) add += 12
+        if (notePitches(sel).length < MAX_CHORD) replace(selected, withPitches(sel, [...notePitches(sel), add]))
+      } else insert({ pitch: nearestLetter(lower, lastPitch()), beats })
     } else if (lower === 'r' || k === '0') {
       insert({ pitch: null, beats })
     } else if (NOTE_VALUES.some((v) => v.key === k)) {
@@ -230,13 +267,13 @@ export function ScoreEditor({ score, onChange }: { score: Score; onChange: (s: S
       remove(selected)
     } else if (selected !== null && sel && sel.pitch !== null && (k === 'ArrowUp' || k === 'ArrowDown')) {
       const up = k === 'ArrowUp' ? 1 : -1
-      if (ev.metaKey || ev.ctrlKey) change(selected, { pitch: sel.pitch + 12 * up })
-      else if (ev.shiftKey) change(selected, { pitch: sel.pitch + up, flat: up < 0 })
-      else change(selected, { pitch: stepToMidi(clampStep(staffStep(sel) + up)), flat: false })
+      if (ev.metaKey || ev.ctrlKey) move(selected, sel.pitch + 12 * up)
+      else if (ev.shiftKey) move(selected, sel.pitch + up, up < 0)
+      else move(selected, stepToMidi(clampStep(staffStep(sel) + up)), false)
     } else if (selected !== null && sel && sel.pitch !== null && (k === '#' || k === '+')) {
-      change(selected, { pitch: sel.pitch + 1, flat: false })
+      move(selected, sel.pitch + 1, false)
     } else if (selected !== null && sel && sel.pitch !== null && k === '-') {
-      change(selected, { pitch: sel.pitch - 1, flat: true })
+      move(selected, sel.pitch - 1, true)
     } else handled = false
     if (handled) ev.preventDefault()
   }
@@ -278,10 +315,10 @@ export function ScoreEditor({ score, onChange }: { score: Score; onChange: (s: S
           <button title="Add a rest after the selected note (R)" onClick={() => insert({ pitch: null, beats })}>
             {glyph(GLYPHS.rest)}
           </button>
-          <button title="Lower the selected note a semitone (-)" disabled={!sel || sel.pitch === null} onClick={() => sel && change(selected!, { pitch: sel.pitch! - 1, flat: true })}>
+          <button title="Lower the selected note a semitone (-)" disabled={!sel || sel.pitch === null} onClick={() => sel && move(selected!, sel.pitch! - 1, true)}>
             {glyph(GLYPHS.flat)}
           </button>
-          <button title="Raise the selected note a semitone (+)" disabled={!sel || sel.pitch === null} onClick={() => sel && change(selected!, { pitch: sel.pitch! + 1, flat: false })}>
+          <button title="Raise the selected note a semitone (+)" disabled={!sel || sel.pitch === null} onClick={() => sel && move(selected!, sel.pitch! + 1, false)}>
             {glyph(GLYPHS.sharp)}
           </button>
           <button title="Delete the selected note (Backspace)" disabled={selected === null} onClick={() => selected !== null && remove(selected)}>
@@ -313,6 +350,35 @@ export function ScoreEditor({ score, onChange }: { score: Score; onChange: (s: S
             ))}
           </select>
         </label>
+        <label title="Match the written pitches themselves, octave included, instead of only the shape of the tune: for a tuned string, a kalimba, a chime. The tempo stays free.">
+          <input
+            type="checkbox"
+            checked={!!score.exact_pitch}
+            onChange={(e) => {
+              onChange({ ...score, exact_pitch: e.target.checked, exact_tolerance: score.exact_tolerance ?? 0.5 })
+              if (e.target.checked) setTranspose(0)
+            }}
+          />{' '}
+          exact pitch
+        </label>
+        {score.exact_pitch && (
+          <label title="How far the performance as a whole may be from the written pitch, in semitones. 0.5 is a quarter tone either side.">
+            ±{' '}
+            <input
+              type="number"
+              min={0.05}
+              max={2}
+              step={0.05}
+              style={{ width: 64 }}
+              value={score.exact_tolerance ?? 0.5}
+              onChange={(e) => {
+                const tol = parseFloat(e.target.value)
+                if (tol >= 0.05 && tol <= 2) onChange({ ...score, exact_tolerance: tol })
+              }}
+            />{' '}
+            semitones
+          </label>
+        )}
         <div className="row tools">
           <button className={playing !== null ? 'sel' : ''} disabled={!notes.length} onClick={togglePlay} title="Play at the written tempo (Space)">
             {playing !== null ? '■ Stop' : '▶ Play'}
@@ -344,6 +410,28 @@ export function ScoreEditor({ score, onChange }: { score: Score; onChange: (s: S
         </div>
       </div>
 
+      {selected !== null && sel && sel.pitch !== null && (
+        <div className="row wrap small">
+          <span className="muted">{notePitches(sel).length > 1 ? 'chord:' : 'note:'}</span>
+          {notePitches(sel).map((p) => (
+            <span key={p} className="row tools">
+              <button title="Lower this pitch a semitone" onClick={() => nudgeTone(selected, p, -1)}>
+                {glyph(GLYPHS.flat)}
+              </button>
+              <span style={{ padding: '0 6px' }}>{midiName(p, sel.flat)}</span>
+              <button title="Raise this pitch a semitone" onClick={() => nudgeTone(selected, p, 1)}>
+                {glyph(GLYPHS.sharp)}
+              </button>
+              {notePitches(sel).length > 1 && (
+                <button title="Take this pitch out of the chord" onClick={() => toggleTone(selected, p)}>
+                  ×
+                </button>
+              )}
+            </span>
+          ))}
+          <span className="muted">Shift+click the staff (or Shift+A–G) to add a pitch to this note</span>
+        </div>
+      )}
       <div className="small muted">
         {sounding} notes · {totalBeats(score)} beats · {seconds.toFixed(1)} s at this tempo
         {sel && ` · selected: ${pitchName(sel)}, ${sel.beats} beat${sel.beats === 1 ? '' : 's'}`}
@@ -355,8 +443,9 @@ export function ScoreEditor({ score, onChange }: { score: Score; onChange: (s: S
       )}
       <div className="small muted">
         Click the staff to add a note where the grey dot shows; click a note to select it and drag it up or down.
-        Keys: A–G add a note, R a rest, ↑ ↓ move (Shift = semitone, ⌘/Ctrl = octave), ← → select, 1–5 length, . dot,
-        Backspace delete, Space play.
+        Shift+click above or below a note to stack a chord on it (again on a pitch to take it away). Keys: A–G add a
+        note (Shift = add to the selected note's chord), R a rest, ↑ ↓ move (Shift = semitone, ⌘/Ctrl = octave), ← →
+        select, 1–5 length, . dot, Backspace delete, Space play.
       </div>
     </div>
   )

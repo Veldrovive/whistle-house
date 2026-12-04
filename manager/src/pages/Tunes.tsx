@@ -55,6 +55,7 @@ function TuneDetail({ tune, onChange }: { tune: Tune; onChange: () => void }) {
 
   const active = pipelines.data?.pipelines.find((p) => p.name === pipelines.data?.active)
   const sounding = score.notes.filter((n) => n.pitch !== null).length
+  const chords = score.notes.some((n) => n.chord?.length)
 
   return (
     <div className="card detail">
@@ -95,10 +96,31 @@ function TuneDetail({ tune, onChange }: { tune: Tune; onChange: () => void }) {
         <ScoreEditor score={score} onChange={editScore} />
       </Suspense>
       <div className="muted small">
-        Only the shape of the tune is matched: it is recognised in any key or octave, whistled or hummed, from half
-        to twice this tempo, and with notes slid together. By default it must stand alone, with a moment of quiet
-        before and after (the <code>score_align</code> settings on the Pipelines page).
+        {score.exact_pitch ? (
+          <>
+            The written pitches themselves are matched (within ±{score.exact_tolerance ?? 0.5} semitones, octave
+            included), from half to twice this tempo: for something tuned, like a string or a kalimba.
+          </>
+        ) : (
+          <>
+            Only the shape of the tune is matched: it is recognised in any key or octave, whistled or hummed, from
+            half to twice this tempo, and with notes slid together.
+          </>
+        )}{' '}
+        By default it must stand alone, with a moment of quiet before and after (the <code>score_align</code>{' '}
+        settings on the Pipelines page).
       </div>
+      {chords && (
+        <div className="warn small">
+          A tune with chords cannot be whistled or hummed. It is matched only on notes that ring (kind{' '}
+          <code>pluck</code>: a plucked string, a kalimba), and no model reports those yet.
+        </div>
+      )}
+      {sounding === 1 && !score.exact_pitch && (
+        <div className="warn small">
+          One note in any key is any note at all: turn on <b>exact pitch</b> for a one-note tune.
+        </div>
+      )}
       {sounding > 0 && sounding < 4 && (
         <div className="warn small">
           Short tunes are easy to whistle by accident. Five or more notes with a leap or two are much safer.

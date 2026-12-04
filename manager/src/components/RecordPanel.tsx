@@ -7,6 +7,10 @@ import { LABELS } from '../lib/labels'
 const HINTS: Record<string, string> = {
   whistle: 'Clean whistling, quiet room. These become positives (pitch auto-labelled).',
   hum: 'Clean humming, quiet room. Positives for the whistle + hum model (pitch auto-labelled); a whistle-only model uses them as hard negatives.',
+  pluck:
+    'Plucked strings (violin pizzicato, guitar), quiet room: single notes left to ring, chords, short patterns. Put the instrument and its tuning in the notes. Kept for the pluck model; no model trains on them yet.',
+  kalimba:
+    'Kalimba tines (or a chime, a music box), quiet room: every tine soft and hard, pairs, short patterns. Kept for the pluck model; no model trains on them yet.',
   speech: 'Talk normally, no whistling. The #1 false-trigger in v1 — collect lots.',
   noise: 'TV, kitchen, doors, typing… anything that is not whistling.',
   music: 'Music playing in the room.',
@@ -14,8 +18,8 @@ const HINTS: Record<string, string> = {
   other: 'Unsorted; excluded from training.',
 }
 
-/** Labels that can be a performance of a tune: it is whistled or hummed. */
-const TUNE_LABELS = ['whistle', 'hum']
+/** Labels that can be a performance of a tune: whistled, hummed, plucked or played on a kalimba. */
+const TUNE_LABELS = ['whistle', 'hum', 'pluck', 'kalimba']
 
 /** Record clips from the server mic into the dataset. */
 export function RecordPanel({

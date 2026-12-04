@@ -31,7 +31,9 @@ from pydantic import BaseModel, Field
 
 from whistle_house.audio.io import load_audio, save_wav
 
-LABELS = ["whistle", "hum", "speech", "noise", "music", "silence", "other"]
+# "pluck" (a plucked string) and "kalimba" are collected for a detector class that does not
+# exist yet: training ignores them for now, like "other".
+LABELS = ["whistle", "hum", "pluck", "kalimba", "speech", "noise", "music", "silence", "other"]
 NEGATIVE_LABELS = {"speech", "noise", "music", "silence"}
 
 Split = Literal["train", "val", "test"]

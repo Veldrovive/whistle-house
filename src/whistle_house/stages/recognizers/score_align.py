@@ -21,10 +21,26 @@ boundaries are ignored and the *score* decides where the notes are:
 4. **Key and tempo** are free: a few candidates of each are tried, then both are refitted
    from the best alignment. Timing is measured from note onset to note onset, relative to
    the tempo, so a note followed by a rest fills the same time as a longer note.
+   A score with ``exact_pitch`` is the exception for the key: only keys within its
+   ``exact_tolerance`` of the written pitch are tried, and the alignment is dropped when the
+   key measured from it (the median offset of the on-pitch pieces) lies outside that. So
+   the limit is a hard one on the performance as a whole; each note is still judged against
+   the measured key with ``pitch_tolerance``, as in any other tune.
 
 The score is ``exp(-mean cost per note)`` in (0, 1]. A tune must normally stand alone: quiet
 before its first note and after its last (``quiet_before_s`` / ``quiet_after_s``), so a short
 tune inside a longer melody does not fire.
+
+**Notes that ring** (kinds in ``onset_kinds``: a plucked string, a kalimba tine) are not
+aligned as a curve: such a note is one pitch, rings on under the next one, and several can
+start together. For them only the starts count (``onsets.py``): the last N onsets, with
+those that start together taken as one chord, against the N written notes. A tune with a
+chord in it is only matched this way. How long a note rings says nothing, so every note is
+taken to last its written length (at the tempo of the performance): the tune fires
+``quiet_after_s`` after the last note's written length if no other note has started, however
+long that note rings, and the note before the tune (taken to be as long as the tune's first
+note) must have ended ``quiet_before_s`` before it. Write a short last note for a quick
+response.
 """
 
 from __future__ import annotations
@@ -36,6 +52,13 @@ import numpy as np
 from pydantic import Field
 
 from whistle_house.stages.base import StageConfig, StageContext, TuneRecognizer, register
+from whistle_house.stages.recognizers.onsets import (
+    Group,
+    Onset,
+    OnsetMatch,
+    group_onsets,
+    match_onsets,
+)
 from whistle_house.tunes import Score, Tune
 from whistle_house.types import TuneMatch, WhistleEvent
 
@@ -46,6 +69,8 @@ MIN_ON_PITCH_FRACTION = 0.5  # ... and this share of its sounded time
 LENGTH_RATIO_LIMIT = 2.5  # a note more than this many times too long/short never matches
 LAST_NOTE_SLACK = 2.0  # the last note is held or clipped freely: its timing counts this much less
 DEFAULT_FRAME_S = 512 / 44100
+MAX_ONSETS = 64  # ringing kinds: onsets remembered ...
+ONSET_MEMORY_S = 60.0  # ... and for how long
 
 
 def hz_to_midi(hz: float | np.ndarray) -> float | np.ndarray:
@@ -124,10 +149,18 @@ class PreparedScore:
     beats: tuple[float, ...]  # onset to next onset (note + rest after it); last: the note alone
     rest_fractions: tuple[float, ...]  # share of ``beats`` that is written rest
     seconds_per_beat: float
+    # exact pitch: the key (performed - written, semitones) must be within +- this; None = free
+    key_limit: float | None = None
+    # every pitch of each sounding note, ascending (one each unless the note is a chord)
+    chords: tuple[tuple[float, ...], ...] = ()
 
     @property
     def n(self) -> int:
         return len(self.pitches)
+
+    @property
+    def has_chords(self) -> bool:
+        return any(len(c) > 1 for c in self.chords)
 
     @property
     def total_beats(self) -> float:
@@ -147,6 +180,7 @@ def prepare_score(score: Score) -> PreparedScore | None:
     """None when the score has no sounding note. Rests before the first note and after the
     last are dropped (they cannot be heard)."""
     pitches: list[float] = []
+    chords: list[tuple[float, ...]] = []
     sounded: list[float] = []
     rests: list[float] = []
     for note in score.notes:
@@ -155,6 +189,7 @@ def prepare_score(score: Score) -> PreparedScore | None:
                 rests[-1] += note.beats
         else:
             pitches.append(float(note.pitch))
+            chords.append(tuple(float(p) for p in note.pitches()))
             sounded.append(float(note.beats))
             rests.append(0.0)
     if not pitches:
@@ -162,7 +197,14 @@ def prepare_score(score: Score) -> PreparedScore | None:
     rests[-1] = 0.0
     beats = [b + r for b, r in zip(sounded, rests, strict=True)]
     fractions = [r / t for r, t in zip(rests, beats, strict=True)]
-    return PreparedScore(tuple(pitches), tuple(beats), tuple(fractions), score.seconds_per_beat)
+    return PreparedScore(
+        tuple(pitches),
+        tuple(beats),
+        tuple(fractions),
+        score.seconds_per_beat,
+        score.exact_tolerance if score.exact_pitch else None,
+        tuple(chords),
+    )
 
 
 # --------------------------------------------------------------------------- alignment
@@ -300,6 +342,13 @@ def _key_candidates(curve: _Curve, prep: PreparedScore, limit: int = 6) -> np.nd
     return np.array(keys)
 
 
+def _exact_keys(limit: float) -> np.ndarray:
+    """Keys tried for an exact-pitch score: the written pitch and up to ``limit`` semitones
+    either side, no more than half a semitone apart (the refit finds the rest)."""
+    n = int(np.ceil(limit / 0.5 - 1e-9))
+    return np.linspace(-limit, limit, 2 * n + 1)
+
+
 def align(
     prep: PreparedScore, pieces: list[Step], starts: list[int], params: AlignParams
 ) -> Alignment | None:
@@ -332,7 +381,8 @@ def align(
         tempos = list(np.geomspace(spb_fast, spb_slow, n_grid))
     slots = sorted({round(float(np.log(np.clip(t, spb_fast, spb_slow))) / 0.08) for t in tempos})
     spbs = np.clip(np.exp(np.array(slots) * 0.08), spb_fast, spb_slow)
-    keys = _key_candidates(curve, prep)
+    exact = prep.key_limit is not None
+    keys = _exact_keys(prep.key_limit) if exact else _key_candidates(curve, prep)
 
     n_keys, n_tempos = len(keys), len(spbs)
     size = n_pieces + 1
@@ -396,6 +446,8 @@ def align(
     order = np.argsort(devs)
     cum = np.cumsum(np.array(weights)[order])
     key1 = float(np.array(devs)[order][np.searchsorted(cum, 0.5 * cum[-1])])
+    if exact and abs(key1) > prep.key_limit + 1e-6:
+        return None  # in tune with itself, but not at the written pitch
     spb1 = spb0
     if n_notes > 1:
         logs = [
@@ -449,9 +501,29 @@ class _KindState:
     pending: _Pending | None = None
 
 
+@dataclass
+class _OnsetPending:
+    """A tune matched on onsets, waiting for quiet after its last one."""
+
+    tune: Tune
+    match: OnsetMatch
+    quiet_until: float  # an onset before this means the phrase went on
+
+
+@dataclass
+class _OnsetState:
+    """A kind whose notes ring (``onset_kinds``): only their starts are kept."""
+
+    finished: list[Onset] = field(default_factory=list)
+    consumed_until: float = -np.inf  # onsets up to here belonged to a match that fired
+    seen: tuple = ()  # the onsets ``pending`` was worked out from
+    pending: _OnsetPending | None = None
+
+
 @register
 class ScoreAlignRecognizer(TuneRecognizer):
-    """Aligns the pitch curve to tunes written as sheet music; free in key and tempo."""
+    """Aligns the pitch curve to tunes written as sheet music; free in tempo, and in key
+    unless the tune asks for its exact pitch."""
 
     name = "score_align"
 
@@ -526,6 +598,24 @@ class ScoreAlignRecognizer(TuneRecognizer):
             description="Most pieces of the pitch curve aligned at once (bounds the cost; "
             "longer phrases are aligned more coarsely)",
         )
+        onset_kinds: list[str] = Field(
+            default_factory=lambda: ["pluck"],
+            description="Kinds whose notes ring on (plucked or struck): matched by when "
+            "each note starts and its pitch, not by the pitch curve. Only these can "
+            "perform a tune with chords",
+        )
+        chord_window_s: float = Field(
+            0.08,
+            ge=0,
+            description="Ringing kinds: notes that start within this long of each other "
+            "are one chord",
+        )
+        extra_pitch_cost: float = Field(
+            1.0,
+            ge=0,
+            description="Ringing kinds: cost of each note sounded together with a written "
+            "note that is not in the score",
+        )
 
     def __init__(self, config: Config, ctx: StageContext):
         super().__init__(config, ctx)
@@ -546,6 +636,7 @@ class ScoreAlignRecognizer(TuneRecognizer):
 
     def reset(self) -> None:
         self._kinds: dict[str, _KindState] = {}
+        self._onsets: dict[str, _OnsetState] = {}
         self._last_fired: dict[str, float] = {}
 
     # ---- tunes
@@ -588,6 +679,8 @@ class ScoreAlignRecognizer(TuneRecognizer):
         c = self.config
         best: _Pending | None = None
         for tune, prep in self._scores():
+            if prep.has_chords:  # a curve is one pitch at a time
+                continue
             if now - self._last_fired.get(tune.id, -np.inf) < c.cooldown_s:
                 continue
             # Pieces a quarter of the tune's shortest note at its written tempo, coarser if
@@ -638,6 +731,101 @@ class ScoreAlignRecognizer(TuneRecognizer):
         st.steps, st.events = [], []  # consume: these notes must not start another match
         return TuneMatch(tune.id, tune.name, now, al.score, pend.events, kind, meta)
 
+    # ---- notes that ring: onsets
+
+    def _best_onsets(
+        self, st: _OnsetState, groups: list[Group], now: float
+    ) -> _OnsetPending | None:
+        """The tune that the newest onsets are, if any: the one with the most notes among
+        those that clear their threshold, then the best score."""
+        c, p = self.config, self.params
+        best: _OnsetPending | None = None
+        rank = (0, 0.0)
+        for tune, prep in self._scores():
+            n = prep.n
+            if len(groups) < n or now - self._last_fired.get(tune.id, -np.inf) < c.cooldown_s:
+                continue
+            m = match_onsets(
+                prep.chords,
+                prep.beats,
+                prep.seconds_per_beat,
+                groups[-n:],
+                keys=None if prep.key_limit is None else _exact_keys(prep.key_limit),
+                key_limit=prep.key_limit,
+                pitch_tolerance=p.pitch_tolerance,
+                on_pitch=ON_PITCH_TOLERANCES * p.pitch_tolerance,
+                off_pitch_cost=p.off_pitch_cost,
+                timing_tolerance=p.timing_tolerance,
+                length_ratio_limit=LENGTH_RATIO_LIMIT,
+                min_tempo_ratio=p.min_tempo_ratio,
+                max_tempo_ratio=p.max_tempo_ratio,
+                extra_pitch_cost=c.extra_pitch_cost,
+            )
+            threshold = tune.threshold if tune.threshold is not None else c.threshold
+            if m is None or m.score < threshold or (n, m.score) <= rank:
+                continue
+            before = groups[-n - 1].t if len(groups) > n else st.consumed_until
+            if c.quiet_before_s > 0 and m.start - before < c.quiet_before_s + m.first_s:
+                continue  # part of a longer phrase
+            quiet = c.quiet_after_s + m.last_s if c.quiet_after_s > 0 else 0.0
+            best, rank = _OnsetPending(tune, m, m.end + quiet), (n, m.score)
+        return best
+
+    def _fire_onsets(self, kind: str, st: _OnsetState, now: float) -> TuneMatch:
+        pend = st.pending
+        assert pend is not None
+        m, tune = pend.match, pend.tune
+        events: list[WhistleEvent] = []
+        notes = []
+        for t, pairs in m.notes:
+            for written, onset in pairs:
+                events.append(onset.event)
+                hz = midi_to_hz(written + m.key)
+                notes.append({"start": t, "end": onset.event.end, "hz": hz, "pitch": written})
+        meta = {
+            "key": m.key,
+            "tempo_bpm": 60.0 / m.seconds_per_beat,
+            "start": m.start,
+            "end": m.end,
+            "slurred": 0,
+            "extra": m.extra,
+            "notes": notes,
+        }
+        self._last_fired[tune.id] = now
+        st.pending, st.seen = None, ()
+        st.consumed_until = m.end + self.config.chord_window_s  # these start no other match
+        return TuneMatch(tune.id, tune.name, now, m.score, events, kind, meta)
+
+    def _process_onsets(
+        self, kind: str, st: _OnsetState, now: float, active: list[WhistleEvent]
+    ) -> list[TuneMatch]:
+        """Notes still ringing count as soon as the detector shows them (``active``), so a
+        tune does not wait for its last note to die away."""
+        c = self.config
+        out: list[TuneMatch] = []
+
+        def current() -> list[Onset]:
+            st.finished = [
+                o for o in st.finished if o.t > max(st.consumed_until, now - ONSET_MEMORY_S)
+            ][-MAX_ONSETS:]
+            ringing = [Onset.of(a) for a in active if a.start > st.consumed_until]
+            return sorted(st.finished + ringing, key=lambda o: o.t)
+
+        onsets = current()
+        if st.pending is not None:
+            later = [o.t for o in onsets if o.t > st.pending.match.end + c.chord_window_s]
+            if later and min(later) >= st.pending.quiet_until:
+                out.append(self._fire_onsets(kind, st, now))  # it had its quiet
+                onsets = current()
+        seen = tuple((o.t, o.pitch) for o in onsets)
+        if seen != st.seen:
+            st.seen = seen
+            groups = group_onsets(onsets, c.chord_window_s)
+            st.pending = self._best_onsets(st, groups, now) if groups else None
+        if st.pending is not None and now >= st.pending.quiet_until + c.settle_s:
+            out.append(self._fire_onsets(kind, st, now))
+        return out
+
     # ---- stage
 
     def process(
@@ -645,8 +833,12 @@ class ScoreAlignRecognizer(TuneRecognizer):
     ) -> list[TuneMatch]:
         c = self.config
         matches: list[TuneMatch] = []
+        ringing = set(c.onset_kinds)
         for ev in sorted(events, key=lambda e: (e.end, e.start)):
             if not ev.contour:
+                continue
+            if ev.kind in ringing:
+                self._onsets.setdefault(ev.kind, _OnsetState()).finished.append(Onset.of(ev))
                 continue
             st = self._kinds.setdefault(ev.kind, _KindState())
             if st.pending is not None:
@@ -669,9 +861,20 @@ class ScoreAlignRecognizer(TuneRecognizer):
                 st.pending = None  # the phrase goes on
             elif now >= end + c.quiet_after_s + c.settle_s:
                 matches.append(self._fire(kind, st, now))
+        sounding = [a for a in active or [] if a.kind in ringing and a.contour]
+        for a in sounding:
+            self._onsets.setdefault(a.kind, _OnsetState())
+        for kind, ost in self._onsets.items():
+            matches += self._process_onsets(kind, ost, now, [a for a in sounding if a.kind == kind])
         return matches
 
     def flush(self, now: float) -> list[TuneMatch]:
-        return [
+        curves = [
             self._fire(kind, st, now) for kind, st in self._kinds.items() if st.pending is not None
         ]
+        rung = [
+            self._fire_onsets(kind, st, now)
+            for kind, st in self._onsets.items()
+            if st.pending is not None
+        ]
+        return curves + rung

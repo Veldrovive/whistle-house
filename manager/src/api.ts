@@ -58,10 +58,19 @@ export type NoteTemplate = {
   log_duration: FeatureStat
   glide: FeatureStat
 }
-/** One written note (pitch = MIDI number) or rest (pitch null). A quarter note is 1 beat. */
-export type ScoreNote = { pitch: number | null; beats: number; flat?: boolean }
-/** A tune as sheet music; matched by the score_align recognizer in any key and tempo. */
-export type Score = { tempo_bpm: number; beats_per_bar: number; notes: ScoreNote[] }
+/** One written note (pitch = MIDI number) or rest (pitch null). A quarter note is 1 beat.
+ *  `chord`: more pitches sounded together with it. */
+export type ScoreNote = { pitch: number | null; beats: number; flat?: boolean; chord?: number[] }
+/** A tune as sheet music; matched by the score_align recognizer at any tempo and, unless
+ *  `exact_pitch` is set, in any key. `exact_tolerance`: how far (semitones) an exact-pitch
+ *  tune may be from the written pitch as a whole. */
+export type Score = {
+  tempo_bpm: number
+  beats_per_bar: number
+  notes: ScoreNote[]
+  exact_pitch?: boolean
+  exact_tolerance?: number
+}
 export type Tune = {
   id: string
   name: string
@@ -116,6 +125,8 @@ export type MatchJson = {
     key?: number
     tempo_bpm?: number
     slurred?: number
+    /** ringing kinds: notes sounded with the tune's that are not in the score */
+    extra?: number
     notes?: { start: number; end: number; hz: number; pitch: number }[]
   }
 }

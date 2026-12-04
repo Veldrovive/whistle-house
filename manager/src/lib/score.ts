@@ -42,11 +42,37 @@ export function vexKey(n: ScoreNote): string {
   return `${(n.flat ? FLAT : SHARP)[midi % 12]}/${Math.floor(midi / 12) - 1}`
 }
 
+/** Every pitch of a note, lowest first: one, or several for a chord (none for a rest). */
+export function notePitches(n: ScoreNote): number[] {
+  return n.pitch === null ? [] : [n.pitch, ...(n.chord ?? [])].sort((a, b) => a - b)
+}
+
+/** The note with these pitches: `pitch` stays the one it was if it is still among them. */
+export function withPitches(n: ScoreNote, pitches: number[]): ScoreNote {
+  const all = [...new Set(pitches)].sort((a, b) => a - b)
+  const main = n.pitch !== null && all.includes(n.pitch) ? n.pitch : all[0]
+  return { ...n, pitch: main, chord: all.filter((p) => p !== main) }
+}
+
+/** The note with every pitch moved so that `pitch` becomes `to`. */
+export function movedTo(n: ScoreNote, to: number, flat = n.flat): ScoreNote {
+  if (n.pitch === null) return n
+  const by = to - n.pitch
+  return { ...n, pitch: to, chord: (n.chord ?? []).map((p) => p + by), flat }
+}
+
 /** "C♯5" */
+export function midiName(midi: number, flat = false): string {
+  const [name, octave] = vexKey({ pitch: midi, beats: 1, flat }).split('/')
+  return name[0].toUpperCase() + (name[1] === '#' ? '♯' : name[1] === 'b' ? '♭' : '') + octave
+}
+
+/** "C♯5", or "D4 + A4" for a chord */
 export function pitchName(n: ScoreNote): string {
   if (n.pitch === null) return 'rest'
-  const [name, octave] = vexKey(n).split('/')
-  return name[0].toUpperCase() + (name[1] === '#' ? '♯' : name[1] === 'b' ? '♭' : '') + octave
+  return notePitches(n)
+    .map((p) => midiName(p, n.flat))
+    .join(' + ')
 }
 
 /** Staff position of a pitch as written: letters above C0 (C4 = 28, D4 = 29, ...). */
@@ -95,7 +121,8 @@ export function barLines(score: Score): { after: Set<number>; crossed: number[] 
 
 export const totalBeats = (score: Score) => score.notes.reduce((a, n) => a + n.beats, 0)
 
-/** Play the score with a plain sine (close to a whistle). Returns a function that stops it. */
+/** Play the score with plain sines (close to a whistle; a chord is one per pitch). Returns
+ *  a function that stops it. */
 export function playScore(
   score: Score,
   opts: { transpose?: number; onNote?: (index: number | null) => void } = {},
@@ -110,15 +137,17 @@ export function playScore(
   score.notes.forEach((n, i) => {
     const length = n.beats * beat
     timers.push(window.setTimeout(() => opts.onNote?.(i), t * 1000))
-    if (n.pitch !== null) {
+    const pitches = notePitches(n)
+    for (const pitch of pitches) {
       const osc = ctx.createOscillator()
       const gain = ctx.createGain()
-      osc.frequency.value = 440 * 2 ** ((n.pitch + (opts.transpose ?? 0) - 69) / 12)
+      const level = 1 / Math.sqrt(pitches.length)
+      osc.frequency.value = 440 * 2 ** ((pitch + (opts.transpose ?? 0) - 69) / 12)
       const start = ctx.currentTime + t
       const end = start + Math.max(0.05, length * 0.9)
       gain.gain.setValueAtTime(0, start)
-      gain.gain.linearRampToValueAtTime(1, start + 0.02)
-      gain.gain.setValueAtTime(1, Math.max(start + 0.02, end - 0.04))
+      gain.gain.linearRampToValueAtTime(level, start + 0.02)
+      gain.gain.setValueAtTime(level, Math.max(start + 0.02, end - 0.04))
       gain.gain.linearRampToValueAtTime(0, end)
       osc.connect(gain).connect(out)
       osc.start(start)

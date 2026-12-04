@@ -551,3 +551,68 @@ def test_each_recognizer_matches_only_its_own_kind_of_tune(tmp_path):
     )
     assert names(by_template) == ["fitted"]
     assert names(by_score.matches) == ["written"]
+
+
+# --------------------------------------------------------------------------- exact pitch
+
+
+def exact(sc: Score, tolerance: float = 0.5) -> Score:
+    return sc.model_copy(update={"exact_pitch": True, "exact_tolerance": tolerance})
+
+
+@pytest.mark.parametrize("tempo", [0.6, 1.0, 1.8])
+def test_exact_pitch_tune_matches_only_at_the_written_pitch(tmp_path, tempo):
+    rec = recognizer(tmp_path, tunes={"exact": exact(ARPEGGIO), "free": KNOCK})
+    rng = np.random.default_rng(0)
+    for off in (-0.4, 0.0, 0.3):  # a little out of tune: still this tune, tempo still free
+        (m,) = listen(rec, *perform(ARPEGGIO, Style(transpose=off, tempo_scale=tempo), rng))
+        assert m.tune_name == "exact" and m.score > 0.7
+        assert m.meta["key"] == pytest.approx(off, abs=0.1)
+    for off in (-12.0, -1.0, -0.7, 0.7, 1.0, 5.0, 12.0):  # another key or octave: not it
+        assert listen(rec, *perform(ARPEGGIO, Style(transpose=off, tempo_scale=tempo), rng)) == []
+    # the other tune in the library is still free in key
+    assert names(listen(rec, *perform(KNOCK, Style(transpose=7.3), rng))) == ["free"]
+
+
+def test_exact_tolerance_is_a_hard_limit_on_the_whole_tune(tmp_path):
+    rng = np.random.default_rng(0)
+    tight = recognizer(tmp_path, tunes={"t": exact(ARPEGGIO, 0.15)})
+    wide = recognizer(tmp_path, tunes={"t": exact(ARPEGGIO, 1.5)})
+    assert names(listen(tight, *perform(ARPEGGIO, Style(transpose=0.1), rng))) == ["t"]
+    assert listen(tight, *perform(ARPEGGIO, Style(transpose=0.3), rng)) == []
+    assert names(listen(wide, *perform(ARPEGGIO, Style(transpose=-1.3), rng))) == ["t"]
+    assert listen(wide, *perform(ARPEGGIO, Style(transpose=1.8), rng)) == []
+    # notes are still judged one by one around the measured key, with pitch_tolerance
+    flat_third = score([(60, 1), (63, 1), (67, 1), (72, 2)])
+    strict = recognizer(tmp_path, tunes={"t": exact(ARPEGGIO, 1.5)}, pitch_tolerance=0.3)
+    assert names(listen(strict, *perform(ARPEGGIO, Style(transpose=0.8), rng))) == ["t"]
+    assert listen(strict, *perform(flat_third, Style(), rng)) == []
+
+
+def test_one_note_at_an_exact_pitch(tmp_path):
+    """The tuned-string case: a single note, of any reasonable length, at one pitch."""
+    a4 = exact(score([(69, 1)]), 0.3)
+    rec = recognizer(tmp_path, tunes={"a string": a4, "d string": exact(score([(62, 1)]), 0.3)})
+    rng = np.random.default_rng(0)
+    for kind in ("whistle", "hum"):
+        for off, tempo in ((0.0, 1.0), (0.2, 0.5), (-0.25, 2.0)):
+            style = Style(transpose=off, tempo_scale=tempo)
+            (m,) = listen(rec, *perform(score([(69, 1)]), style, rng), kind)
+            assert (m.tune_name, m.kind) == ("a string", kind)
+    assert names(listen(rec, *perform(score([(62, 1)]), Style(), rng))) == ["d string"]
+    for pitch in (57, 68, 70, 81, 64):
+        assert listen(rec, *perform(score([(pitch, 1)]), Style(), rng)) == []
+    assert listen(rec, *perform(score([(69, 1)]), Style(transpose=0.5), rng)) == []
+    # it must stand alone: followed or preceded by another note it is not the one-note tune
+    assert listen(rec, *perform(score([(69, 1), (62, 1)]), Style(), rng)) == []
+    assert listen(rec, *perform(score([(64, 1), (69, 1)]), Style(), rng)) == []
+    # (the same note twice in quick succession reads as one longer note and does match:
+    # a one-note tune has no rhythm to tell them apart)
+    assert names(listen(rec, *perform(score([(69, 1), (69, 1)]), Style(), rng))) == ["a string"]
+
+
+def test_exact_pitch_fields_default_to_the_old_behaviour():
+    assert prepare_score(ARPEGGIO).key_limit is None
+    assert prepare_score(exact(ARPEGGIO, 0.25)).key_limit == 0.25
+    old = Score.model_validate({"tempo_bpm": 90, "beats_per_bar": 3, "notes": []})
+    assert old.exact_pitch is False

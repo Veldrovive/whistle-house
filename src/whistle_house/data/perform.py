@@ -6,6 +6,11 @@ key, at another tempo, with notes off pitch and off time, run together, or joine
 candidate per frame through a ``ContourTracker``), so slides merge into one event and leaps
 split events just as they do live. ``render_audio`` makes the curve audible (a sine), for
 tests through a whole pipeline.
+
+``perform_plucked`` is the same for something that rings (a plucked string, a kalimba): one
+event per note, of one pitch, overlapping the next, with chords started together.
+``stream_events`` hands such events to a recognizer as a detector would: still sounding
+first, finished when they end.
 """
 
 from __future__ import annotations
@@ -17,7 +22,7 @@ import numpy as np
 
 from whistle_house.stages.detectors.common import ContourTracker
 from whistle_house.tunes import Score
-from whistle_house.types import WhistleEvent
+from whistle_house.types import ContourPoint, WhistleEvent
 
 FRAME_S = 512 / 44100  # the stock transforms' hop
 
@@ -123,3 +128,58 @@ def render_audio(times: np.ndarray, curve: np.ndarray, sample_rate: int) -> np.n
     level = np.convolve(level > 0.5, smooth / smooth.sum(), mode="same")
     phase = 2 * np.pi * np.cumsum(440.0 * 2.0 ** ((pitch - 69.0) / 12.0)) / sample_rate
     return (0.4 * level * np.sin(phase)).astype(np.float32)
+
+
+def perform_plucked(
+    score: Score,
+    style: Style,
+    rng: np.random.Generator,
+    ring_s: float = 1.2,
+    strum_s: float = 0.0,
+    kind: str = "pluck",
+    frame_s: float = FRAME_S,
+) -> list[WhistleEvent]:
+    """The note events of a plucked performance: every pitch of every note rings for about
+    ``ring_s`` whatever its written length (so notes overlap), and the pitches of a chord
+    start ``strum_s`` apart, lowest first. Uses ``Style``'s tempo, key, intonation, timing
+    and jitter; the rest of it is about sustained notes."""
+    spb = score.seconds_per_beat / style.tempo_scale
+    events: list[WhistleEvent] = []
+    t = style.lead_s
+    for note in score.notes:
+        length = note.beats * spb * float(np.exp(rng.normal(0, style.timing_sd)))
+        for j, written in enumerate(note.pitches()):
+            pitch = written + style.transpose + rng.normal(0, style.intonation_sd)
+            start = t + j * strum_s
+            n = max(4, int(ring_s * rng.uniform(0.7, 1.3) / frame_s))
+            midi = pitch + rng.normal(0, style.jitter_sd, n)
+            contour = [
+                ContourPoint(start + i * frame_s, 440.0 * 2.0 ** ((m - 69.0) / 12.0), 1.0)
+                for i, m in enumerate(midi)
+            ]
+            events.append(WhistleEvent(start, contour[-1].t, contour, kind=kind))
+        t += length
+    return events
+
+
+def stream_events(
+    events: list[WhistleEvent],
+    chunk_s: float = 8 * FRAME_S,
+    tail_s: float = 2.0,
+    min_points_active: int = 3,
+) -> Iterator[tuple[float, list[WhistleEvent], list[WhistleEvent]]]:
+    """Hand overlapping events to a recognizer in real-time order, ``chunk_s`` at a time:
+    yields (stream time, events that ended in the chunk, events still sounding with their
+    contour so far), until ``tail_s`` after the last one ended."""
+    end = max((e.end for e in events), default=0.0) + tail_s
+    now = prev = 0.0
+    while now < end:
+        now += chunk_s
+        finished = [e for e in events if prev < e.end <= now]
+        active = []
+        for e in events:
+            so_far = [pt for pt in e.contour if pt.t <= now]
+            if e.end > now and len(so_far) >= min_points_active:
+                active.append(WhistleEvent(e.start, so_far[-1].t, so_far, kind=e.kind))
+        yield now, finished, active
+        prev = now

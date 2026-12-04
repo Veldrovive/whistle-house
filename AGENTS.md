@@ -31,6 +31,11 @@ audio ─▶ Transform ─▶ [Filter, Filter, …] ─▶ WhistleDetector ─�
   that need notes must find them in the contours (`score_align` does; `note_template`
   assumes one event per note and fails on legato). A recognizer also gets the notes still
   sounding (`process(events, now, active)`) and a `flush(now)` at the end of a stream.
+* **Notes that ring are the exception** (kind `pluck`: a plucked string, a kalimba tine).
+  There an event is a note: one pitch, overlapping the next, several starting together for a
+  chord. `score_align` matches such kinds by their starts only (`onset_kinds`, see "Tunes").
+  No detector reports `pluck` events yet: the learned detector takes one pitch per kind per
+  frame, so chords need a model and labels with several pitches per frame.
 * **Streaming only.** Stages receive data incrementally and keep their own state. Offline analysis
   (`Pipeline.analyze`) and training-data generation feed whole signals through the *same*
   streaming code. Invariant: streaming in any chunk size == offline. Tests enforce this, so don't
@@ -82,7 +87,11 @@ src/whistle_house/
                                `speech_hold_s`: hums held back while / after speech (needs a
                                checkpoint with a speech output)
     recognizers/score_align.py    tunes written as sheet music: aligns the score to the pitch
-                                  curve, free in key and tempo (see "Tunes" below)
+                                  curve, free in tempo and (unless the tune asks for its
+                                  exact pitch) in key (see "Tunes" below)
+    recognizers/onsets.py         the same tunes on notes that ring (plucked, struck): onsets
+                                  grouped into chords against the written notes; used by
+                                  score_align for its `onset_kinds`
     recognizers/note_template.py  per-note template fitted from examples (one event per note)
   audio/             io.py (load/save/resample), sources.py (MicSource, ReplaySource, ArraySource;
                      MicSource resamples when the device can't run at the pipeline rate),
@@ -94,7 +103,9 @@ src/whistle_house/
                      `*-gate` recipes), synth_whistle, synth_hum, synth_pseudo_speech,
                      labelled-clip augmentation (splice_notes, warp_clip, reverse/envelope)
     perform.py       simulated performances of a Score (key, tempo, slides, sloppiness) as a
-                     pitch curve -> events through the real ContourTracker; for recognizer tests
+                     pitch curve -> events through the real ContourTracker; for recognizer tests.
+                     `perform_plucked` + `stream_events`: the same for notes that ring
+                     (overlapping one-pitch events, chords, strumming)
     training.py      collect_sources (+ LabelCache pitch auto-labels), ExampleGenerator (one f0
                      label column per class), MIX_PRESETS / HUM_MIX_PRESETS (what is in an
                      example), AUGMENT_PRESETS (the channel and room it goes through; the
@@ -121,8 +132,8 @@ manager/             Vite + React + TS manager website
   src/api.ts         typed client — mirror of server/app.py routes
   src/pages/         Live, Data, Tunes, Pipelines, Models, Outputs
   src/lib/score.ts   pitch spelling, note values, bar lines, WebAudio playback of a Score
-  src/components/    ScoreEditor (sheet-music editor, VexFlow; lazy-loaded, ~900 kB with its
-                     music font), Spectrogram (canvas + SVG overlays), SchemaForm, AnalysisView
+  src/components/    ScoreEditor (sheet-music editor with chords and the exact-pitch switch,
+                     VexFlow; lazy-loaded, ~900 kB with its music font), Spectrogram (canvas + SVG overlays), SchemaForm, AnalysisView
                      (spectrograms + Original/Processed playback), RecordPanel,
                      NoiseProfilePanel (extra controls under a spectral_gate / adaptive_gate
                      filter), AdaptiveGateLive (Live page: which background the room is in) (collapsed
@@ -131,7 +142,8 @@ manager/             Vite + React + TS manager website
 tests/               pytest: transform parity (v1 + librosa), pipeline, tunes, noise gate, external data,
                      augmentation labels, server API, harmonic model (test_harmonic.py),
                      overtone rejection (test_overtones.py), written tunes against simulated
-                     performances (test_score_align.py), model report (test_inspect.py),
+                     performances (test_score_align.py), plucked performances, chords and
+                     exact pitch on onsets (test_onsets.py), model report (test_inspect.py),
                      ONNX export == torch + thread limit (test_onnx.py),
                      mic watchdog (test_engine_watchdog.py), adaptive_gate (test_adaptive_gate.py),
                      speech output + speech hold (test_speech_head.py),
@@ -282,7 +294,8 @@ with different flags than it had (look at the pane for the last command line).
 
 * A tune is written in the manager's Tunes page (`ScoreEditor`): notes and rests with lengths
   in beats, a base tempo, playback. Stored as `Tune.score` (`pitch` = MIDI number or null for
-  a rest, `beats`, quarter = 1; `flat` and `beats_per_bar` are display only). A pipeline
+  a rest, `beats`, quarter = 1; `chord` = more pitches sounded with it; `flat` and
+  `beats_per_bar` are display only). A pipeline
   matches written tunes only if its recognizer is `score_align` (the Tunes page warns and
   offers to switch the active pipeline); `note_template` only matches fitted templates.
 * **Matching is deliberately loose.** Only intervals and relative note lengths count: any key
@@ -308,6 +321,41 @@ with different flags than it had (look at the pane for the last command line).
   went from 1 of 400 to 7 (either option alone) or 10 (both); against the five 4-8 note
   test tunes from 5 to 9 of 400. The median matrix costs ~4 ms per alignment at 96 pieces
   on a Mac; not timed on the Pi.
+* **Exact pitch** (`Score.exact_pitch`, the "exact pitch" box in the editor; added
+  2026-12-03 for tuned things: a string, a kalimba). The written pitches themselves count,
+  octave included, and the tempo stays free. Only keys within `Score.exact_tolerance`
+  semitones (default 0.5) of the written pitch are tried, and a match is dropped when the
+  key measured from it (the median offset of its on-pitch notes) is outside that: a hard
+  limit on the performance as a whole (in simulation a ±0.5 tune matched from -0.4 to +0.4
+  and nothing at ±0.7 or an octave away), while each note is still judged around the
+  measured key with `pitch_tolerance`. `meta.key` of a match is then how far out of tune the
+  instrument is. A one-note tune only makes sense this way (the Tunes page says so); in a
+  curve kind it matches a single standing-alone note 0.25x-3x its written length, and two
+  quick notes of that pitch read as one.
+* **Notes that ring: `onset_kinds`** (default `["pluck"]`; `recognizers/onsets.py`). A
+  plucked or struck note is one pitch, rings on under the next, and several can start
+  together, so the curve alignment does not apply. For these kinds every event is an onset
+  (its start; its pitch = the median of its first 0.25 s, so a note still ringing already
+  has its final value), onsets within `chord_window_s` (0.08) of each other are one chord,
+  and the last N groups are compared one to one with the N written notes: every written
+  pitch of a note must be in its group (pitches sounded beyond them cost `extra_pitch_cost`
+  each, default 1: a chord is not its top line, and a single note is not a chord), and the
+  times from onset to onset are judged against the beats at a fitted tempo. How long a note
+  rings says nothing, so each note is taken to last its written length: the tune fires
+  `quiet_after_s` (+ `settle_s`) after the last note's written length if nothing else has
+  started, while that note still rings, and the note before the tune (taken to be as long
+  as the tune's first note) must have ended `quiet_before_s` before it. **Write a short
+  last note for a quick response** (an eighth at 100 bpm: 1.05 s after the pluck). Of
+  several tunes that match, the one with the most notes wins. **Chords** (`ScoreNote.chord`;
+  Shift+click or Shift+A-G in the editor) are only matched this way: a curve kind skips a
+  tune that has one. Simulation only (`perform_plucked`; `tests/test_onsets.py`): all of
+  400 mildly sloppy plucked performances (0.15 st pitch error, 10% timing error, any key,
+  0.6-1.7x tempo, chords strummed over up to 30 ms) of 4 tunes of 3-4 notes, two of them
+  with chords, matched (5th percentile of scores 0.88), and none of 1000 random 3-7 note
+  melodies did. Untested on a real detector, because none reports
+  `pluck` events yet. Known gaps: a ringing note that the detector drops and picks up again
+  would count as a second onset; a chord strummed slower than `chord_window_s` falls apart
+  into single notes.
 * **A tune must stand alone** (default): quiet before the first note (`quiet_before_s`) and
   after the last (`quiet_after_s`, then `settle_s` for the detector's latency), because short
   tunes are often inside longer ones. So a match fires ~0.75 s after the last note. Set
@@ -335,7 +383,9 @@ with different flags than it had (look at the pane for the last command line).
   `whistle` (clean, quiet room: becomes positives, with pitch auto-labelled by `peak_tracker`),
   `speech` (lots; the v1 failure mode), `noise`/`music` (TV, kitchen, doors…), `silence`,
   `hum` (clean humming: positives for the `harmonic` model, pitch labelled by pYIN; a
-  whistle-only model uses them as hard negatives alongside the external hums).
+  whistle-only model uses them as hard negatives alongside the external hums),
+  `pluck` (plucked strings) and `kalimba` (labels since 2026-12-03, collected for the
+  `pluck` class that does not exist yet: training ignores them, like `other`; see Roadmap).
 * **Hums (first 6 clips, MacBook mic, one low voice):** f0 82-190 Hz. The fundamental is the
   strongest harmonic in most frames, h2 is 1-9 dB below, h3 -10…-16 dB, h4+ ≤ -25 dB; 75-90%
   of the energy is below 300 Hz, so `stft_mel`'s default range drops what carries the pitch
@@ -833,6 +883,45 @@ stack (~14 dB harmonics over gaps on the frames that fire, vs ~30 dB on hums).
   (today it is neither class; MUSAN music is an interferer); sustained instrument notes are
   harmonic combs too; re-record hums on the Pi's USB mic.
 
+* **Plucked notes (`pluck`: violin pizzicato, kalimba) as a third kind: tunes side done,
+  detector not started** (2026-12-03). Tunes can ask for exact pitch and hold chords, and
+  `score_align` matches ringing kinds on onsets (see "Tunes"), tested in simulation only.
+  Still needed: a `pluck` class in `data/training.CLASSES` whose labels and candidate
+  picking allow several pitches per frame (both are one pitch per kind today), a
+  `synth_pluck`, external positives, bowed notes and music as negatives, the owner's violin
+  clips for the fine-tune (a `pluck` recording label), and a check of what the tracker does
+  with a decaying note (dropouts would read as new onsets). Data survey of 2026-12-03
+  (nothing downloaded; licences as read on the sources' own pages, check before shipping):
+  real violin pizzicato that may be used commercially is scarce, about 500 notes in all:
+  University of Iowa MIS (91 single notes in the 2012 set, ~300 more in older multi-note
+  files that need splitting; "without restrictions"; matching arco files for negatives),
+  VSCO 2 Community Edition (CC0; 44 solo + 44 section notes), Philharmonia samples (49-69,
+  MP3, free to use but not to redistribute). OrchideaSOL has 485 but is non-commercial and
+  behind a login. The bulk of plucked notes would be guitar and harp: NSynth acoustic guitar
+  (13,343 notes with exact pitch, 16 kHz, CC BY 4.0; NSynth does not mark pizzicato on its
+  strings), GuitarSet solo takes (CC BY 4.0, per-string f0), VCSL and Etherealwinds harps.
+  Bowed negatives: Iowa arco, TinySOL, Philharmonia arco, VSCO sustains.
+  **Kalimba and other struck bars** (same survey, same caveats): real kalimba data is
+  smaller still, about 160 notes from about 8 instruments, all CC0: VCSL plucked idiophones
+  (109 notes, 5 kalimbas / mbiras, traditional tunings so f0 must be estimated per file,
+  down to 49 Hz), FreePats Kalimba, Freesound pack 38696 (17 notes soft and hard, needs a
+  login), NeoSoundFonts/SimonePiervergili-Kalimba (17 notes). Bars: VCSL glockenspiel and
+  hand chimes, Iowa Bells (82) and Vibraphone (168), a few CC0 music-box packs on
+  Freesound; NSynth has 27,722 acoustic "mallet" notes of unknown make-up. Exclude:
+  Harmonic Frontier Kalimba (NC), Pianobook (terms forbid it), Sonatina (Sampling Plus),
+  tubular bells (the named pitch has no partial at f0). So a synthesiser carries the
+  pretraining. What the literature measures (Chapman 2006 / 2012, Souza 2011): a kalimba
+  note is a strong fundamental + one overtone at 5.3-6.9 x f0 that dies within about half
+  the note + a 10-60 ms thumb click, with box resonances at 100-600 Hz; two damped sines
+  already passed informal listening. Modal (additive) synthesis in numpy is enough for
+  tines, bars and forks (glockenspiel partials 2.76, 5.40; tuning-fork clang about 6x);
+  plucked strings as harmonics with amplitude sin(n pi beta) / n^2, decay growing with n^2,
+  inharmonicity f_n = n f0 sqrt(1 + B n^2), or Karplus-Strong. Violin pizzicato is short:
+  one fit to the Iowa notes gives T60 of about 0.7-1.1 s stopped, about 4 s open (hobby
+  project, low confidence). Decay times per register were not found anywhere: measure them
+  on the fetched samples. **Consequence for the model:** after its first 100-300 ms a
+  kalimba note is a pure tone, like a whistle, so only the onset and the decay tell the
+  two kinds apart; expect today's whistle output to fire on one (not tried).
 * Written tunes: evaluate `score_align` on real performances (MLEnd has 8 known songs with
   the song in the manifest: write one's opening as a tune, measure recall on it and false
   triggers on the other seven); show why a try-out did not match (best alignment and score
