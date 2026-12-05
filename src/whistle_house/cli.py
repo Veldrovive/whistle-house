@@ -338,6 +338,39 @@ def cmd_noise_delete(args) -> None:
     NoiseProfileStore(_paths(args).noise_profiles).delete(args.name)
 
 
+def cmd_pluck_labels(args) -> None:
+    """Note labels for clips of plucked notes (labels `pluck`, `kalimba`)."""
+    from whistle_house.data.pluck_labels import PLUCK_LABELS, label_recordings
+    from whistle_house.data.store import RecordingStore
+
+    paths = _paths(args)
+    store = RecordingStore(paths.recordings)
+    ids = args.recordings.split(",") if args.recordings else None
+    res = label_recordings(store, paths.label_cache, ids, workers=args.workers)
+    if not res.clips:
+        raise SystemExit(f"no recordings labelled {' or '.join(PLUCK_LABELS)}")
+    for label, decay in res.decay.items():
+        n = res.decay_notes[label]
+        how = f"{decay[0]:.3g} * hz^{decay[1]:.2f} dB/s" if decay else "not fitted (too few notes)"
+        print(f"{label}: usual decay of a plucked note {how}, from {n} notes")
+
+    def fmt(t) -> str:
+        return f"{t.hz:.1f} Hz @ {t.onset:.2f} s"
+
+    for rec in sorted((store.get(i) for i in res.clips), key=lambda r: r.created):
+        c = res.clips[rec.id]
+        unsure = "   unsure: " + ", ".join(fmt(t) for t in c.unsure) if c.unsure else ""
+        print(
+            f"{rec.id:14s} {rec.label:8s} {rec.duration:5.1f} s  {len(c.notes):2d} notes: "
+            + ", ".join(fmt(t) for t in c.notes)
+            + unsure
+        )
+        if args.verbose:
+            for t in c.rest:
+                if t.snr >= 30:
+                    print(f"{'':16s}no note: {fmt(t)}, {t.why}")
+
+
 def cmd_hum_labels(args) -> None:
     """pYIN pitch labels for hum recordings: voiced %, pitch range, harmonic profile."""
     import numpy as np
@@ -618,6 +651,16 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--harmonics", type=int, default=8, help="harmonics to profile")
     p.add_argument("--workers", type=int, default=1)
     p.set_defaults(fn=cmd_hum_labels)
+
+    p = sub.add_parser(
+        "pluck-labels", help="note labels for clips of plucked notes ('pluck', 'kalimba')"
+    )
+    p.add_argument("--recordings", help="comma-separated recording ids (default: all of them)")
+    p.add_argument("--workers", type=int, default=4, help="processes (0 = in this one)")
+    p.add_argument(
+        "-v", "--verbose", action="store_true", help="also what was not taken for a note"
+    )
+    p.set_defaults(fn=cmd_pluck_labels)
 
     p = sub.add_parser(
         "inspect-model",

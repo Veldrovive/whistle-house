@@ -53,6 +53,9 @@ export type SpectrogramProps = {
   notes?: { start: number; end: number; hz: number }[]
   /** reference pitch track (e.g. pYIN hum labels): [time s, Hz] points, Hz 0 = gap */
   pitch?: [number, number][]
+  /** reference notes (the plucked-note labeller): a bar from onset to end at the pitch,
+   *  with a tick at the onset; `unsure` ones are drawn dashed in another colour */
+  labels?: { onset: number; end: number; hz: number; unsure?: boolean }[]
   scores?: number[]
   /** per-kind score traces (whistle, hum); drawn instead of `scores` when present */
   kindScores?: KindScores
@@ -155,6 +158,14 @@ export function Spectrogram(p: SpectrogramProps) {
             vectorEffect="non-scaling-stroke"
           />
         ))}
+        {p.labels
+          ?.filter((n) => n.hz >= p.freqs[0] && n.hz <= p.freqs[p.freqs.length - 1])
+          .map((n, i) => (
+            <g key={`l${i}`} className={`label-note${n.unsure ? ' unsure' : ''}`}>
+              <line x1={x(n.onset)} x2={x(n.end)} y1={y(n.hz)} y2={y(n.hz)} vectorEffect="non-scaling-stroke" />
+              <line x1={x(n.onset)} x2={x(n.onset)} y1={y(n.hz) - 22} y2={y(n.hz) + 22} vectorEffect="non-scaling-stroke" />
+            </g>
+          ))}
         {p.active?.map((e, i) => (
           <polyline key={`a${i}`} points={line(e)} className={`ev active ${kindClass(e)}`} vectorEffect="non-scaling-stroke" />
         ))}

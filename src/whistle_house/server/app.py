@@ -324,6 +324,28 @@ def create_app(
         except ImportError as e:
             raise HTTPException(501, f"needs the ml extra (librosa): {e}") from e
 
+    @app.get("/api/recordings/{rec_id}/pluck-notes")
+    async def pluck_notes(rec_id: str):
+        """Notes of a clip of plucked notes (offline labeller, cached per clip): `notes`,
+        `unsure` (a second note or a tone ringing along) and `rest` (what is no note, with
+        why). `decay` is the usual decay of this label's notes, when there are enough."""
+        if not S.recordings.audio_path(rec_id).exists():
+            raise HTTPException(404, f"recording {rec_id} not found")
+        from whistle_house.data import pluck_labels as pl
+
+        def work() -> dict:
+            label = S.recordings.get(rec_id).label
+            res = pl.label_recordings(S.recordings, S.paths.label_cache, [rec_id], workers=2)
+            decay = res.decay.get(label)
+            return {
+                **res.clips[rec_id].to_json(),
+                "decay": None if decay is None else {"c": decay[0], "a": decay[1]},
+                "decay_notes": res.decay_notes.get(label, 0),
+                "decay_min_notes": pl.PluckLabelConfig().decay_min_notes,
+            }
+
+        return await asyncio.to_thread(work)
+
     @app.patch("/api/recordings/{rec_id}")
     def update_recording(rec_id: str, upd: RecordingUpdate) -> Recording:
         return S.recordings.update(rec_id, upd)

@@ -100,6 +100,10 @@ tr.sel, .item.sel { background: #24344a; }
 .spec .ev.kind-hum { stroke: #35e0d0; }
 .spec .ev.active.kind-hum { stroke: #a5f3ec; }
 .spec .pitch { fill: none; stroke: #4be08a; stroke-width: 2; stroke-dasharray: 6 3; }
+.spec .label-note line { stroke: #4be08a; stroke-width: 2; }
+.spec .label-note.unsure line { stroke: #ffb347; stroke-dasharray: 5 3; }
+.label-note-text { color: #4be08a; }
+.label-unsure-text { color: #ffb347; }
 .spec .score { fill: none; stroke: #4cc38a; stroke-width: 1.5; opacity: 0.9; }
 .spec .score.kind-whistle { stroke: #5aa9ff; }
 .spec .score.kind-hum { stroke: #35e0d0; }

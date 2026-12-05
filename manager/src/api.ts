@@ -140,6 +140,29 @@ export type HumPitch = {
   f0_p5?: number
   f0_p95?: number
 }
+/** One steady, decaying tone the note labeller found in a clip of plucked notes. */
+export type PluckTone = {
+  onset: number
+  end: number
+  hz: number
+  level: number // dB just after the pluck
+  snr: number // dB over the room
+  rate: number // dB per second of decay
+  rel: number // dB relative to the loudest note of its pluck
+  why: string // set on what is not a note
+}
+/** Note labels of a recording (offline labeller for `pluck` / `kalimba` clips; nothing
+ *  about the instrument's tuning goes in). `unsure`: a softer second note of a chord or
+ *  another tine ringing along. `decay`: usual decay of this label's notes, c * hz^a dB/s,
+ *  which settles unsure tones; null until the label has `decay_min_notes` notes. */
+export type PluckNotes = {
+  notes: PluckTone[]
+  unsure: PluckTone[]
+  rest: PluckTone[]
+  decay: { c: number; a: number } | null
+  decay_notes: number
+  decay_min_notes: number
+}
 
 /** Live state of one filter for the frames of a websocket "frames" message
  *  (Filter.telemetry on the server). `series` holds one entry per frame. */
@@ -345,6 +368,7 @@ export const api = {
       'blob',
     ),
   humPitch: (id: string) => req<HumPitch>('GET', `/api/recordings/${id}/hum-pitch`),
+  pluckNotes: (id: string) => req<PluckNotes>('GET', `/api/recordings/${id}/pluck-notes`),
   analyze: (recording_id: string, pipeline?: string | PipelineSpec) =>
     req<Analysis>(
       'POST',

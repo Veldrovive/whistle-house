@@ -111,6 +111,9 @@ src/whistle_house/
                      example), AUGMENT_PRESETS (the channel and room it goes through; the
                      `*-gate` ones also gate half of the examples, see "Gated examples"),
                      speech_labels (frame labels for the presence-only `speech` output)
+    pluck_labels.py  note labels for clips of notes that ring (`kalimba`, `pluck`): steady
+                     decaying tones grouped into plucks, no tuning goes in; numpy / scipy
+                     only, cached per clip (see "Plucked-note labels")
     hum_labels.py    pYIN hum pitch labels (offline, librosa), harmonic-level profile
   external/          external datasets: base.py (download/prepare/manifest framework),
                      datasets.py (mlend_whistles, mlend_hums, musan, esc50, demand)
@@ -134,7 +137,8 @@ manager/             Vite + React + TS manager website
   src/lib/score.ts   pitch spelling, note values, bar lines, WebAudio playback of a Score
   src/components/    ScoreEditor (sheet-music editor with chords and the exact-pitch switch,
                      VexFlow; lazy-loaded, ~900 kB with its music font), Spectrogram (canvas + SVG overlays), SchemaForm, AnalysisView
-                     (spectrograms + Original/Processed playback), RecordPanel,
+                     (spectrograms + Original/Processed playback; pYIN pitch over `hum`
+                     clips, note labels over `kalimba` / `pluck` clips), RecordPanel,
                      NoiseProfilePanel (extra controls under a spectral_gate / adaptive_gate
                      filter), AdaptiveGateLive (Live page: which background the room is in) (collapsed
                      to one line by default), NoiseProfiles (Data page: make a profile from a
@@ -143,7 +147,8 @@ tests/               pytest: transform parity (v1 + librosa), pipeline, tunes, n
                      augmentation labels, server API, harmonic model (test_harmonic.py),
                      overtone rejection (test_overtones.py), written tunes against simulated
                      performances (test_score_align.py), plucked performances, chords and
-                     exact pitch on onsets (test_onsets.py), model report (test_inspect.py),
+                     exact pitch on onsets (test_onsets.py), plucked-note labeller on
+                     synthetic tines (test_pluck_labels.py), model report (test_inspect.py),
                      ONNX export == torch + thread limit (test_onnx.py),
                      mic watchdog (test_engine_watchdog.py), adaptive_gate (test_adaptive_gate.py),
                      speech output + speech hold (test_speech_head.py),
@@ -192,6 +197,8 @@ uv run whistle-house warmstart                 # fetch -> pretrain -> fine-tune 
 uv run whistle-house noise-profile create room --add   # profile from all 'silence' recordings,
                                                # + add a spectral_gate to the default pipeline
 uv run whistle-house hum-labels                # pYIN pitch + harmonic profile of every 'hum' clip
+uv run whistle-house pluck-labels [-v]         # notes of every 'kalimba' / 'pluck' clip (-v: also
+                                               # what was not taken for a note, and why)
 uv run whistle-house inspect-model humnet      # -> data/reports/humnet/index.html (~1 min,
                                                # ~1.7 GB peak; Models page: "Build report")
 uv run whistle-house export-onnx humnet        # -> data/models/humnet.onnx, checked against
@@ -386,6 +393,24 @@ with different flags than it had (look at the pane for the last command line).
   whistle-only model uses them as hard negatives alongside the external hums),
   `pluck` (plucked strings) and `kalimba` (labels since 2026-12-03, collected for the
   `pluck` class that does not exist yet: training ignores them, like `other`; see Roadmap).
+* **Plucked-note labels: `data/pluck_labels.py`** (2026-12-04; how it works is in the
+  module docstring, what it was measured on in the roadmap's kalimba paragraph and the
+  notebook). The third auto-labeller, for `kalimba` and `pluck` clips: notes as (onset,
+  end, Hz), several at once, and **no note table, scale or reference pitch** (the owner's
+  requirement). `label_clip` sorts a clip's steady decaying tones into `notes`, `unsure`
+  (6-22 dB under its pluck's loudest: a softer second note of a chord or another tine
+  ringing along) and `rest` (overtone, harmonics, quieter ringing; each with `why`).
+  `label_recordings` takes the recordings of one label as one instrument: with 20 certain
+  notes over an octave it fits their usual decay (`c * hz^a` dB/s) and settles the unsure
+  tones with it (`apply_decay`); below that they stay unsure. That decay cue is a property
+  of one instrument and its limits were set on one kalimba: a second kalimba or a violin
+  under the same label would spoil the fit, so give another instrument another label.
+  Labels are cached per clip before the cue in `data/cache/labels/pluck-<config>.json`.
+  The Data page draws them over a clip (solid green = note, dashed orange = unsure, with
+  the rejected tones listed): `GET /api/recordings/<id>/pluck-notes`. The first request
+  labels every clip of that label (0.6 s per clip on a Mac, in two worker processes so the
+  live engine's thread is left alone; not timed on the Pi). Nothing trains on these labels
+  yet. Known gap: a loud sound over a ringing note cuts it in two (module docstring).
 * **Hums (first 6 clips, MacBook mic, one low voice):** f0 82-190 Hz. The fundamental is the
   strongest harmonic in most frames, h2 is 1-9 dB below, h3 -10…-16 dB, h4+ ≤ -25 dB; 75-90%
   of the energy is below 300 Hz, so `stft_mel`'s default range drops what carries the pitch
@@ -921,7 +946,42 @@ stack (~14 dB harmonics over gaps on the frames that fire, vs ~30 dB on hums).
   project, low confidence). Decay times per register were not found anywhere: measure them
   on the fetched samples. **Consequence for the model:** after its first 100-300 ms a
   kalimba note is a pure tone, like a whistle, so only the onset and the decay tell the
-  two kinds apart; expect today's whistle output to fire on one (not tried).
+  two kinds apart; expect today's whistle output to fire on one.
+  **First kalimba clips (2026-12-04; notebook `2026-12-04-kalimba-labels.md`; the labeller
+  is `data/pluck_labels.py`, which gives the prototype's labels on these clips).** 58 clips on the Fifine: 43 single
+  notes, 12 two-note chords, two melodies, one with speech on top. **Requirement from the
+  owner: nothing may rely on the instrument's exact notes** (it is tuned to itself, not to
+  a reference): a note is found wherever it is and given a pitch. So the labeller has no
+  note table, scale or reference pitch. What it found: 17 pitches, a C major scale from
+  265.6 Hz to 1346 Hz, 16-38 cents sharp of A = 440 with F5 at +51; a tine repeats within
+  2 cents an hour apart. Fundamental 35 dB and more over the room, decay about
+  `0.0056 * hz^1.37` dB/s (14 at C4, 129 at E6; x1.2 scatter); overtone at 6.47-6.57x for
+  C4-A4, gone in 0.2-0.5 s and sometimes louder than the fundamental at the start.
+  **Other tines ring along with a pluck**, up to 7 dB under the plucked note, and the 2nd
+  harmonic lands 2-14 cents from the tine an octave up. The labeller (186 ms window,
+  steady decaying tones, tones that start together = one pluck, its loudest = the note,
+  onsets timed from the pluck's high partials) gives exactly one note on all 43
+  single-note clips, onset within 6 ms for 90% of them. **Loudness cannot tell the second
+  note of a chord (1-20 dB under the first) from a tine ringing along (7 dB and more
+  under):** 2 of 12 chords right. A tine that rings along dies 1.2-2.9x faster than a
+  plucked note of its pitch; with that cue (a two-number line of decay against pitch,
+  fitted to the plucks of the same clips) 11 of 12 chords give two notes and no single
+  clip does, but the limits were set on these clips and one step either way loses 3
+  chords or adds a false note. So for training: single-note clips are the certain labels,
+  chords and melodies are best made by mixing them, tones that ring along are left out of
+  the loss, and recorded chords are for testing. Mixing is a fair stand-in: a recorded
+  chord differs from the sum of two single takes about as much as a true sum of other
+  takes does (19% against 15% of the energy at the fundamentals; two takes of one note an
+  hour apart: 21%), each note keeps its pitch within 1 cent and its decay; but one chord
+  of the two lowest tines (C4 + F4) carries a sum tone at f1 + f2, 31 dB under the louder
+  note, that no mix has (notebook, section 8). `peak_tracker` with the labelling params
+  cannot do the job (0 of 34 notes below A4, 33 events that are no note). Not recorded:
+  three-note chords, a tine plucked again while ringing, damped notes on purpose (three
+  muted G4 plucks in one melody are not labelled). **The deployed model reports 32 of the
+  92 notes as events** (15 `hum`, 17 `whistle`), so a kalimba can trigger whistle / hum
+  tunes until there is a `pluck` class; none fired during the first recording. Next:
+  labels with several pitches per frame in `data/training.py` (certain notes from
+  single-note clips, mixed into chords and melodies), then the `pluck` class.
 * Written tunes: evaluate `score_align` on real performances (MLEnd has 8 known songs with
   the song in the manifest: write one's opening as a tune, measure recall on it and false
   triggers on the other seven); show why a try-out did not match (best alignment and score

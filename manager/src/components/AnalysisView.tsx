@@ -1,5 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { api, decodeBlock, type Analysis, type HumPitch, type PipelineSpec, type Recording } from '../api'
+import {
+  api,
+  decodeBlock,
+  type Analysis,
+  type HumPitch,
+  type PipelineSpec,
+  type PluckNotes,
+  type PluckTone,
+  type Recording,
+} from '../api'
 import { useAction } from '../lib/hooks'
 import { Spectrogram } from './Spectrogram'
 
@@ -36,6 +45,27 @@ export function AnalysisView({
     () => (hum ? hum.f0.map((hz, i) => [i / hum.rate, hz] as [number, number]) : undefined),
     [hum],
   )
+  // clips of plucked notes: overlay the offline note labels (what a pluck class would train on)
+  const plucked = recording.label === 'kalimba' || recording.label === 'pluck'
+  const [pluck, setPluck] = useState<PluckNotes | null>(null)
+  const pluckAction = useAction()
+  useEffect(() => {
+    setPluck(null)
+    if (!plucked) return
+    let stale = false
+    pluckAction.run(() => api.pluckNotes(recording.id)).then((n) => !stale && n && setPluck(n))
+    return () => {
+      stale = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recording.id, plucked])
+  const pluckLabels = useMemo(
+    () => pluck && [...pluck.notes, ...pluck.unsure.map((n) => ({ ...n, unsure: true }))],
+    [pluck],
+  )
+  const tone = (n: PluckTone) => `${n.hz.toFixed(1)} Hz at ${n.onset.toFixed(2)} s`
+  const pluckHidden = (axis: number[]) =>
+    (pluckLabels ?? []).filter((n) => n.hz < axis[0] || n.hz > axis[axis.length - 1]).length
 
   useEffect(() => {
     setRes(null)
@@ -134,6 +164,61 @@ export function AnalysisView({
           )}
         </div>
       )}
+      {plucked && (
+        <div
+          className="small"
+          title="Offline note labels: steady tones that start abruptly and die away. Nothing about the instrument's tuning is used. Solid green bars on the transform spectrogram are notes; dashed orange ones are unsure (a softer second note of a chord, or another tine ringing along with the pluck)."
+        >
+          <b>Plucked notes (auto-label)</b>{' '}
+          {pluckAction.busy && (
+            <span className="muted">labelling… (the first time, every clip with this label: a minute or two)</span>
+          )}
+          {pluckAction.error && <span className="error">{pluckAction.error}</span>}
+          {pluck && (
+            <>
+              <span className="label-note-text">
+                {pluck.notes.length} {pluck.notes.length === 1 ? 'note' : 'notes'}
+                {pluck.notes.length > 0 && ': '}
+                {pluck.notes.map(tone).join(' · ')}
+              </span>
+              {pluck.unsure.length > 0 && (
+                <span className="label-unsure-text">
+                  {' · '}
+                  {pluck.unsure.length} unsure:{' '}
+                  {pluck.unsure.map((n) => `${tone(n)} (${n.rel.toFixed(0)} dB)`).join(' · ')}
+                </span>
+              )}
+              {res && pluckHidden(res.raw_axis.freqs) > 0 && (
+                <span className="muted">
+                  {' · '}
+                  {pluckHidden(res.raw_axis.freqs)} outside this transform's{' '}
+                  {res.raw_axis.freqs[0].toFixed(0)}–{res.raw_axis.freqs[res.raw_axis.freqs.length - 1].toFixed(0)} Hz, not drawn
+                </span>
+              )}
+              <div
+                className="muted"
+                title="A tone that only rings along with a pluck dies faster than a plucked note of its pitch. With enough notes of one label, how fast its plucked notes die (against pitch) settles most unsure tones. It is a property of this one instrument, and the limits were set on one kalimba."
+              >
+                {pluck.decay
+                  ? `decay cue on: plucked '${recording.label}' notes die at ${pluck.decay.c.toPrecision(2)} × Hz^${pluck.decay.a.toFixed(2)} dB/s (from ${pluck.decay_notes} notes)`
+                  : `loudness only: the decay cue needs ${pluck.decay_min_notes} notes over an octave with the label '${recording.label}' (${pluck.decay_notes} so far)`}
+              </div>
+              {pluck.rest.some((n) => n.snr >= 30) && (
+                <details>
+                  <summary className="muted">tones not taken for a note</summary>
+                  {pluck.rest
+                    .filter((n) => n.snr >= 30)
+                    .map((n, i) => (
+                      <div key={i} className="muted clickable" onClick={() => seek(n.onset - 0.2)}>
+                        {tone(n)}: {n.why}
+                      </div>
+                    ))}
+                </details>
+              )}
+            </>
+          )}
+        </div>
+      )}
       {busy && <div className="muted">analysing…</div>}
       {error && <div className="error">{error}</div>}
       {res && raw && filt && (
@@ -149,6 +234,7 @@ export function AnalysisView({
             times={res.raw.times}
             segments={recording.segments}
             pitch={humTrack}
+            labels={pluckLabels ?? undefined}
             playhead={playhead}
             onSeek={seek}
           />
