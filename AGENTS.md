@@ -480,83 +480,16 @@ with different flags than it had (look at the pane for the last command line).
   `DetectorOutput.onsets` (-> `AnalysisResult.onsets`, `onsets` in `/api/analyze` and in
   the websocket "frames" message), and the Data and Live spectrograms draw them as short
   vertical ticks in a pale shade of the kind's colour, brighter the surer.
-  **Status: code and tests only.** No model with the class has been trained to the end. An
-  8-epoch start on synthetic notes alone was stopped (it ran on the Mac, which is not
-  where training runs): at epoch 7 its val `pluck_f1` was 0.43 and rising, and with the
-  thresholds turned down a 3-epoch checkpoint put both notes of a recorded chord of the
-  owner's kalimba, which it had never heard, at the right pitch and time. That is one clip,
-  not a result. Not tried on a model with the class: `inspect-model`, `--quant int8`, the
-  Pi. Next: train on lgn9 (notebook: the commands), score with
-  `notebook/scripts/2026-12-04-pluck-class/eval_recordings.py`.
-* **Hums (first 6 clips, MacBook mic, one low voice):** f0 82-190 Hz. The fundamental is the
-  strongest harmonic in most frames, h2 is 1-9 dB below, h3 -10…-16 dB, h4+ ≤ -25 dB; 75-90%
-  of the energy is below 300 Hz, so `stft_mel`'s default range drops what carries the pitch
-  (use `stft_log`). Pitch labels come from pYIN (`data/hum_labels.py`: 96-100% of frames
-  voiced, cached in `data/cache/labels/hum-*.npz`), not `peak_tracker`. The manager overlays
-  them (dashed green) on `hum` recordings. Re-check on the Pi's USB mic, which may roll off
-  the fundamental. The speech clips (same voice) have nearly the same per-frame harmonic
-  profile as the hums (h2 -11...-16, h3 -12...-16, h4 -19...-26 dB): what separates them is how the comb moves
-  over time, which is why the hum model has a longer time receptive field.
-* **Hum training data** (only when `hum` is one of the model's classes, i.e. `--arch harmonic`
-  or `--classes whistle,hum`): mic `hum` clips and external `hum` clips (MLEnd hums, 4804
-  clips / 21.6 h; pYIN takes ~37 core-minutes once, cached in `<external>/labels/*-hum-*.npz`)
-  are positives; `synth_hum` fills gaps (source-filter harmonic stack, sometimes high-passed
-  like a small mic; the label stays the fundamental). `HUM_MIX_PRESETS` splits each mix
-  between whistle, hum and nothing. Hum clips are then never used as interferers. Mic hum
-  clips get the same training-only augmentation as mic whistles.
-  Clips recorded for a tune (its page, or "Collect data" on the Live page with a tune
-  picked) are `whistle` or `hum` clips with a `tune_id` (try-outs of a written tune, or
-  examples for a fitted template). The two labels are treated alike there.
-* **Mic self-noise: `spectral_gate`.** The USB mic is noisy (steady hiss, ~-35 dBFS). Record
-  20-30 s of `silence`, measure a noise profile (manager: the panel under a `spectral_gate`
-  filter; CLI: `noise-profile create`), and the gate keeps only bins > `n_std` noise std-devs
-  above the noise mean. On the real mic it removed every false event on held-out silence
-  (`noise_floor`: 30 in 28 s) and, unlike `noise_floor`, does not swallow long held notes.
-  Profiles are measured at the filter's position (upstream chain is fingerprinted; a mismatch
-  refuses to build) and are immutable: make a new one when the mic, gain or room changes.
-* **Several backgrounds: `adaptive_gate`.** A room has more than one steady background
-  (quiet, fridge running, bathroom fan with the door open / closed). `adaptive_gate` holds one
-  profile per background (`profiles`, all measured at its position: record a `silence` take of
-  each, with notes saying which, and measure one profile per background in the panel under the
-  filter) and runs a discrete Bayes filter (HMM forward pass) over (profile, foreground) per
-  frame: profiles switch rarely (`dwell_s` 20), foreground comes and goes (`fg_onset_s` 0.5,
-  `fg_release_s` 0.7); a background frame is scored per bin as the profile's Gaussian plus a
-  `rise_prob` 0.05 chance of the bin being raised by 0..`rise_db` 40 dB; a foreground frame has
-  a flat `-log(fg_width_db)` (20) for every profile, so speech or a whistle holds the belief over
-  profiles instead of moving it; the per-bin mean log-likelihood counts as
-  `evidence_fraction` (0.25) x n_bins independent bins for "is this frame background at all"
-  and `profile_evidence_fraction` (0.003) x n_bins for "which profile" (see below). The gate is `spectral_gate`'s with the
-  posterior mixture of the profiles as the noise (moment-matched mean/std in dB; it smooths
-  `x`, not `x - mu`); with one profile it equals `spectral_gate` (tested). The Live page shows
-  the per-frame posterior, the foreground probability and the noise in use (`Filter.telemetry`
-  -> `StepResult.filter_state` -> `filter_state` in the websocket "frames" message). On the 5
-  real Fifine silence takes (quiet, fridge, fan door open / closed / two doors closed;
-  profiles from the first half of each take, scored on the second half, after the first 2 s)
-  the right profile won on 96-100% of frames, clean and with synthetic speech, whistle, hum or
-  white-noise bursts on top (mean 99.1%). Caveats: the foreground was synthetic, train and test
-  halves came from the same take, not yet timed on the Pi (on a Mac the front end with it costs
-  ~0.07 ms per frame), and no model has been trained behind it (checkpoints trained ungated or
-  behind `spectral_gate` will see different input). A narrow whistle only raises a few bins, so
-  it mostly scores as background plus raised bins (foreground stays low), which also keeps the
-  belief where it was.
-  **Do not raise `profile_evidence_fraction` to make it "more decisive".** The first version
-  used 0.25 for both questions and flickered: on 90 s from the live mic the top profile
-  changed 456 times (median run 0.1 s), because frames overlap 8x and the room never matches
-  a profile exactly. At 0.003: 2 changes on the same 90 s, half-take accuracy 100%, a switch
-  settles in 0.2-0.6 s (up to ~1.2 s under speech). **Cross-take check** (second silence and
-  fridge takes, 2026-11-23): the two fridge takes agree (0.09 sd per bin) and a fridge profile
-  from one take is right on 100% of the other, 0 flips. The two silence takes do not: the
-  first ("Actually pretty silent", profile `fifine`) has 8.5 dB more below 140 Hz than the
-  second, more than the fridge adds there, so it is a different background (quiet + some low
-  rumble) and the second take scored against the first's profiles is called "fridge" 60-80%
-  of the time. With the second take as its own profile, quiet > fridge > quiet > fridge (15 s
-  each, fridge profile from the other take) gave exactly 3 switches, clean and under
-  synthetic speech. Lesson: every background the room can be in needs a profile, backgrounds
-  combine (rumble x fridge x fan), and a "foreground" bar that stays up in a quiet room means
-  no profile fits. `hold_during_foreground` (default on) applies the profile transition only
-  to the background part of the belief, so the belief does not move while a sound is on top
-  (live capture: belief moved 1.44 per second during foreground in the first version, 0.014
-  now); off, it leaks towards uniform at 1/`dwell_s` per second of talking.
+  **Status: first models training.** Four runs were started on lgn9 on 2026-12-04 23:08
+  (tmux window `pluck-chain`, `scratch/pluck/chain.sh` there; notebook section 4):
+  `pluck-pretrain` (`harmonic_long` from scratch, all pluck examples synthetic) ->
+  `pluck-ft`, and `pluck-add-pretrain` (the class added to `humnet-long-room-pretrain`) ->
+  `pluck-add-ft`, each scored on the kalimba recordings with
+  `notebook/scripts/2026-12-04-pluck-class/eval_recordings.py` into
+  `scratch/pluck/score-<name>.txt`. No result yet: read those files before saying
+  anything about how well it works. Not tried on a model with the class:
+  `inspect-model`, `--quant int8`, the Pi. The targets of the class are built in torch on
+  the training device (`_all_targets(..., dev)`): in numpy they cost a second a batch.
 * **Noise robustness is synthetic.** `data/training.py` mixes clean whistles with interferers at
   random SNR (−3…25 dB), plus random gain, EQ and reverb. Interferers come from negative
   recordings on this mic, files in `data/noise/**`, and `synth_pseudo_speech` (harmonic stacks

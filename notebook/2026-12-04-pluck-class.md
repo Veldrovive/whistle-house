@@ -82,28 +82,50 @@ training, smoke runs included, belongs on lgn9. What it showed before that:
   397.6 Hz at 1.19 s), and 23 onset peaks at 1.17-1.21 s near 403 Hz, all under 0.25.
   One clip of an instrument it never heard, thresholds chosen after looking: an anecdote.
 
-lgn9 could not be reached from the Mac that evening (ssh timed out). To run there once it
-can (checkout `~/projects/whistle-house`, one free GPU, tmux window `train`, under
-`scripts/train-forever.sh`; the kalimba clips have to be copied into its `data/recordings`
-from dirk first):
+## 4. The runs on lgn9 (started 2026-12-04 23:08, not finished when this was written)
 
-```bash
-# 1. does the class learn, with real whistles / hums / speech around it?
-.venv/bin/whistle-house train-detector --pipeline hum-log --arch harmonic_long \
-  --add-classes pluck --onsets all --aux speech --mix pretrain --augment room-gate \
-  --external all --name pluck-pretrain --epochs 60 --steps-per-epoch 500 --workers 16
-# 2. the owner's clips (single notes only are used)
-.venv/bin/whistle-house train-detector --pipeline hum-log --init-from pluck-pretrain \
-  --mix finetune --augment room-mic-gate --external all --keep last --patience 0 \
-  --epochs 20 --steps-per-epoch 100 --name pluck-ft --workers 16
-# 3. score both on the recordings: the pretrain has never heard the kalimba
-.venv/bin/python notebook/scripts/2026-12-04-pluck-class/eval_recordings.py data pluck-pretrain
-.venv/bin/python notebook/scripts/2026-12-04-pluck-class/eval_recordings.py data pluck-ft
-```
+Machine: lgn9, GPU 0, tmux window `pluck-chain` of session `whistle-house`; chain script
+`scratch/pluck/chain.sh` there (not in the repo), log `scratch/pluck/chain.log`, one log
+per run next to it, scores in `scratch/pluck/score-<name>.txt`. Code at `b461304`. The 58
+kalimba clips were copied into lgn9's `data/recordings` (161 recordings there now; 30
+single-note clips in the train split, 7 in val). All four runs: pipeline `hum-log`
+(`stft_log`, no filters), `--external all`, batch 32, 512 validation examples, whistle +
+hum + pluck with an onset output each and the speech output.
 
-The numbers that matter: on the pretrain (an unheard instrument), notes found on the
-single-note clips and the chords, and events that are no note; then the same after the
-fine-tune on the chords and melodies, which are never trained on. And what the whistle
-and hum outputs do on kalimba clips with the class there (the deployed model reports 32
-of 92 notes as whistles or hums).
+| run | from | recipe |
+|---|---|---|
+| `pluck-pretrain` | scratch, `harmonic_long` | `--mix pretrain --augment room`, 60 x 500 steps |
+| `pluck-ft` | `pluck-pretrain` | `--mix finetune --augment room-mic-gate --keep last --lr 5e-4`, 40 x 100 steps |
+| `pluck-add-pretrain` | `humnet-long-room-pretrain` (the pretrain behind the deployed model), class and outputs added | the pretrain recipe, `--lr 1e-3`, 30 x 500 steps |
+| `pluck-add-ft` | `pluck-add-pretrain` | as `pluck-ft` |
 
+The two lines run side by side; each pretrain is scored on the kalimba recordings before
+its fine-tune (`eval_recordings.py`), each fine-tune after. In the pretrain mix every pluck
+example is synthetic, so the pretrains never hear the owner's kalimba: their score on it
+is the test of "an instrument never heard". The fine-tunes use the single-note clips of
+the train split; chords, melodies and the held-out single notes are the test there.
+
+Trade-offs taken: both lines on one GPU (an epoch is about 190 s with the machine's load
+at 130; the earlier `harmonic_long` pretrain took 95 s alone), no gate in the pretrain
+(as for the deployed model, whose gated examples came in the fine-tune), one seed.
+
+**What went wrong on the way.** The first start took 10 min an epoch with the GPU idle:
+the new target maps (bumps and masks over the bins for every note, onset and ignored
+tone) were built in numpy on the training process, 1.0 s a batch against 0.035 s for the
+old targets. They are now built in torch on the training device (0.09 s a batch on the
+H100, `b461304`). Restarting, I killed the processes by a pattern that also matched the
+`train-forever.sh` wrappers, so the chain went on to score and fine-tune 1-epoch
+checkpoints; I stopped it, removed those scores and started the chain again from
+scratch. `scratch/pluck/chain-aborted-1.log` is that first attempt.
+
+First epoch of the restart: `pluck-pretrain` whistle F1 0.62, hum 0.26, pluck 0.00, loss
+2.16; `pluck-add-pretrain` starts (epoch 0, the checkpoint with the new outputs untrained)
+at whistle 0.88, hum 0.88, pluck 0.02 and is unchanged after one epoch. Nothing can be
+said yet.
+
+The numbers that matter when it is done: on the pretrains (an unheard instrument), notes
+found on the single-note clips and the chords, and events that are no note; after the
+fine-tunes the same on the chords, melodies and held-out single notes. And what the
+whistle and hum outputs do on kalimba clips now that the class is there (the deployed
+model reports 32 of 92 notes as whistles or hums), and whether whistle and hum scores
+held up next to `humnet-long-room-pretrain` / `humnet-long-gate-ft`.
