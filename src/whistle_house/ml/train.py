@@ -232,35 +232,41 @@ _ONSET_GAP = 3
 _ONSET_JUMP = 1.5  # semitones
 
 
-def _near(bins: np.ndarray, n_bins: int, width: float) -> np.ndarray:
-    """bins (..., S) fractional (NaN = none) -> (..., F): is a bin within ``width`` of one?"""
-    d = np.abs(np.arange(n_bins, dtype=np.float32) - bins[..., None])
-    return np.nan_to_num(d, nan=np.inf).min(axis=-2) <= width
+def _near(bins, n_bins: int, width: float, dev="cpu") -> torch.Tensor:
+    """bins (..., S) fractional (NaN = none) -> (..., F) bool: is a bin within ``width`` of
+    one? (The maps over the bins are built in torch, on ``dev``: in numpy on the training
+    process they took a second per batch and left the GPU idle.)"""
+    bins = torch.as_tensor(bins, dtype=torch.float32, device=dev)
+    grid = torch.arange(n_bins, dtype=torch.float32, device=dev)
+    d = torch.nan_to_num((grid - bins[..., None]).abs(), nan=float("inf"))
+    return d.amin(dim=-2) <= width
 
 
-def _bumps(bins: np.ndarray, n_bins: int, sigma_bins: float = 1.0) -> np.ndarray:
+def _bumps(bins, n_bins: int, dev="cpu", sigma_bins: float = 1.0) -> torch.Tensor:
     """bins (B, T, S) fractional (NaN = none) -> (B, T, F): a gaussian bump at each."""
-    centre = np.nan_to_num(bins, nan=-1e3).astype(np.float32)[..., None]
-    grid = np.arange(n_bins, dtype=np.float32)
-    return np.exp(-0.5 * ((grid - centre) / sigma_bins) ** 2).max(axis=-2)
+    bins = torch.as_tensor(bins, dtype=torch.float32, device=dev)
+    grid = torch.arange(n_bins, dtype=torch.float32, device=dev)
+    centre = torch.nan_to_num(bins, nan=-1e3)[..., None]
+    return torch.exp(-0.5 * ((grid - centre) / sigma_bins) ** 2).amax(dim=-2)
 
 
-def _onset_map(bins: np.ndarray, n_bins: int) -> np.ndarray:
+def _onset_map(bins, n_bins: int, dev="cpu") -> torch.Tensor:
     """Onset target (B, T, F) from the bins (B, T, S) of the notes starting in each frame:
     a bump there and ``_ONSET_SHOULDER`` of one in the frames either side."""
-    onset = _bumps(bins, n_bins)
-    side = np.zeros_like(onset)
+    onset = _bumps(bins, n_bins, dev)
+    side = torch.zeros_like(onset)
     side[:, 1:] = onset[:, :-1]
-    side[:, :-1] = np.maximum(side[:, :-1], onset[:, 1:])
-    return np.maximum(onset, _ONSET_SHOULDER * side).astype(np.float32)
+    side[:, :-1] = torch.maximum(side[:, :-1], onset[:, 1:])
+    return torch.maximum(onset, _ONSET_SHOULDER * side)
 
 
-def _mono_onsets(f0: np.ndarray, freqs: np.ndarray) -> dict:
+def _mono_onsets(f0: np.ndarray, freqs: np.ndarray, dev="cpu") -> dict:
     """Onset target of a class with one pitch per frame, from its f0 labels (B, T): a note
     starts where the sound comes in after ``_ONSET_GAP`` frames without it, or where the
     pitch jumps by more than ``_ONSET_JUMP`` semitones from one frame to the next. Where it
     comes back after a shorter gap, or is already on in the first frame, nobody can say:
-    those cells are left out (``onset_w``)."""
+    those cells are left out (``onset_w``). Maps are torch tensors on ``dev``, the bins of
+    the starts (``onset_bins``, (B, T, 1)) numpy."""
     n = len(freqs)
     v = f0 > 0
     before = np.zeros_like(f0)
@@ -274,47 +280,44 @@ def _mono_onsets(f0: np.ndarray, freqs: np.ndarray) -> dict:
     on = (v & quiet) | jump
     doubt = v & ~on & ~(before > 0)
     ob = f0_to_bins(np.where(on, f0, 0.0), freqs)[..., None]
-    onset = _onset_map(ob, n)
-    unsure = _near(f0_to_bins(np.where(doubt, f0, 0.0), freqs)[..., None], n, 2.5)
-    return {
-        "onset": onset,
-        "onset_w": (~(unsure & (onset < 0.1))).astype(np.float32),
-        "onset_bins": ob,
-    }
+    onset = _onset_map(ob, n, dev)
+    unsure = _near(f0_to_bins(np.where(doubt, f0, 0.0), freqs)[..., None], n, 2.5, dev)
+    return {"onset": onset, "onset_w": (~(unsure & (onset < 0.1))).float(), "onset_bins": ob}
 
 
-def _poly_targets(y: np.ndarray, cols, freqs: np.ndarray) -> dict:
+def _poly_targets(y: np.ndarray, cols, freqs: np.ndarray, dev="cpu") -> dict:
     """Targets of a class whose notes ring, from the label array y (B, T, C) and the class's
     ``poly_columns``: pitch map ``sal`` (B, T, F) with a bump per sounding note, onset map
     ``onset`` with a bump where a note starts, and for each the cells that count (``*_w``:
-    not those near a tone to ignore, unless a note is there). Also the fractional bins of the
-    notes (B, T, P), of the starting ones, and of the tones to ignore."""
+    not those near a tone to ignore, unless a note is there); torch tensors on ``dev``. Also
+    (numpy) the fractional bins of the notes (B, T, P), of the starting ones, and of the
+    tones to ignore."""
     notes, flags, ignore = (y[..., c] for c in cols)
     n = len(freqs)
     nb, ib = f0_to_bins(notes, freqs), f0_to_bins(ignore, freqs)
-    sal = _bumps(nb, n)
+    sal = _bumps(nb, n, dev)
     ob = np.where(flags > 0.5, nb, np.nan)
-    onset = _onset_map(ob, n)
+    onset = _onset_map(ob, n, dev)
     # the start of a tone to ignore: where its column was free or held another pitch before
     before = np.zeros_like(ignore)
     before[:, _ONSET_FRESH:] = ignore[:, :-_ONSET_FRESH]
-    fresh = _near(np.where(ignore != before, ib, np.nan), n, 2.5)
+    fresh = _near(np.where(ignore != before, ib, np.nan), n, 2.5, dev)
     return {
-        "sal": sal.astype(np.float32),
-        "sal_w": (~(_near(ib, n, 2.5) & (sal < 0.1))).astype(np.float32),
+        "sal": sal,
+        "sal_w": (~(_near(ib, n, 2.5, dev) & (sal < 0.1))).float(),
         "onset": onset,
-        "onset_w": (~(fresh & (onset < 0.1))).astype(np.float32),
+        "onset_w": (~(fresh & (onset < 0.1))).float(),
         "note_bins": nb,
         "onset_bins": ob,
         "ignore_bins": ib,
     }
 
 
-def _class_targets(y: np.ndarray, classes, aux, name: str, freqs: np.ndarray) -> dict:
+def _class_targets(y: np.ndarray, classes, aux, name: str, freqs: np.ndarray, dev="cpu") -> dict:
     """``_poly_targets`` or ``_mono_onsets`` of class ``name``, whichever kind it is."""
     if name in POLY_CLASSES:
-        return _poly_targets(y, poly_columns(classes, aux, name), freqs)
-    return _mono_onsets(y[..., classes.index(name)], freqs)
+        return _poly_targets(y, poly_columns(classes, aux, name), freqs, dev)
+    return _mono_onsets(y[..., classes.index(name)], freqs, dev)
 
 
 def _all_targets(
@@ -323,26 +326,28 @@ def _all_targets(
     aux: tuple[str, ...],
     freqs: np.ndarray,
     onsets: tuple[str, ...] = (),
+    dev="cpu",
 ) -> dict:
-    """Every class's targets from a label array: presence ``pres`` (B, T, K) and the frames
-    it counts in ``pres_w``, pitch maps ``sal`` (B, T, K, F) and their cells ``sal_w``, and
-    for the classes with an onset output (``onsets``) ``onset`` / ``onset_w`` (B, T, O, F)."""
+    """Every class's targets from a label array, as torch tensors on ``dev``: presence
+    ``pres`` (B, T, K) and the frames it counts in ``pres_w``, pitch maps ``sal``
+    (B, T, K, F) and their cells ``sal_w``, and for the classes with an onset output
+    (``onsets``) ``onset`` / ``onset_w`` (B, T, O, F)."""
     nk = len(classes)
-    pres, sal = _targets(y[..., :nk], freqs)
-    pres_w, sal_w = np.ones_like(pres), np.repeat(pres[..., None], len(freqs), axis=-1)
-    per = {name: _class_targets(y, classes, aux, name, freqs) for name in onsets}
+    pres, sal = (torch.from_numpy(a).to(dev) for a in _targets(y[..., :nk], freqs))
+    pres_w, sal_w = torch.ones_like(pres), pres[..., None].repeat(1, 1, 1, len(freqs))
+    per = {name: _class_targets(y, classes, aux, name, freqs, dev) for name in onsets}
     for k, name in enumerate(classes):
         if name not in POLY_CLASSES:
             continue
-        t = per.get(name) or _class_targets(y, classes, aux, name, freqs)
-        state = y[..., k]
-        pres[..., k], pres_w[..., k] = state > 0.5, state >= 0
-        sal[..., k, :] = t["sal"]
-        sal_w[..., k, :] = t["sal_w"] * pres[..., k, None]
+        t = per.get(name) or _class_targets(y, classes, aux, name, freqs, dev)
+        state = torch.from_numpy(np.ascontiguousarray(y[..., k])).to(dev)
+        pres[..., k], pres_w[..., k] = (state > 0.5).float(), (state >= 0).float()
+        sal[:, :, k] = t["sal"]
+        sal_w[:, :, k] = t["sal_w"] * pres[..., k, None]
     out = {"pres": pres, "pres_w": pres_w, "sal": sal, "sal_w": sal_w}
     if onsets:
-        out["onset"] = np.stack([per[name]["onset"] for name in onsets], axis=2)
-        out["onset_w"] = np.stack([per[name]["onset_w"] for name in onsets], axis=2)
+        out["onset"] = torch.stack([per[name]["onset"] for name in onsets], dim=2)
+        out["onset_w"] = torch.stack([per[name]["onset_w"] for name in onsets], dim=2)
     return out
 
 
@@ -351,20 +356,23 @@ def _poly_counts(present: np.ndarray, sal: np.ndarray, y: np.ndarray, cols, freq
     predicted, sal (B, T, F) probabilities. Returns [right pitch peaks, false ones, false
     ones on an overtone or harmonic of a note, notes found, notes, notes in frames called
     present]."""
-    t = _poly_targets(y, cols, freqs)
     n = len(freqs)
-    nb, ib = t["note_bins"], t["ignore_bins"]
+    nb = f0_to_bins(y[..., cols[0]], freqs)
+    ib = f0_to_bins(y[..., cols[2]], freqs)
     peaks = np.zeros_like(sal, bool)
     peaks[..., 1:-1] = (sal[..., 1:-1] > sal[..., :-2]) & (sal[..., 1:-1] >= sal[..., 2:])
     peaks &= (sal >= 0.5) & present[..., None]
-    at_note, at_ignore = _near(nb, n, 1.5), _near(ib, n, 2.5)
+    at_note, at_ignore = _near(nb, n, 1.5).numpy(), _near(ib, n, 2.5).numpy()
     false = peaks & ~at_note & ~at_ignore
     # a false peak at 2x, 3x, 4x or 5-7.3x a note of its frame is the note's own partial
-    over = 0
-    for b, f, k in np.argwhere(false):
+    # (looked up for at most 2000 of them: an untrained model has a great many)
+    where = np.argwhere(false)
+    over = 0.0
+    for b, f, k in where[:2000]:
         ratio = freqs[k] / y[b, f, cols[0]][y[b, f, cols[0]] > 0]
         harmonic = (np.abs(ratio[:, None] / np.array([2, 3, 4]) - 1) < 0.04).any()
         over += bool(harmonic or np.any((ratio > 4.8) & (ratio < 7.5)))
+    over *= len(where) / max(min(len(where), 2000), 1)
     wide = peaks.copy()
     wide[..., 1:] |= peaks[..., :-1]
     wide[..., :-1] |= peaks[..., 1:]
@@ -394,7 +402,7 @@ def _onset_counts(onset: np.ndarray, target: dict) -> np.ndarray:
     the highest of its 3x3 neighbours; it is right within 3 frames and 2 bins of a labelled
     start (each start takes one), and not counted where the target leaves cells out."""
     top = (onset >= 0.5) & (onset == maximum_filter(onset, size=(1, 3, 3)))
-    top &= target["onset_w"] > 0
+    top &= target["onset_w"].cpu().numpy() > 0
     ob = target["onset_bins"]
     out = np.zeros(4)
     for b in range(len(onset)):
@@ -494,7 +502,7 @@ def _evaluate(
             for o, name in enumerate(onsets, start=nk):
                 starts[name] += _onset_counts(
                     torch.sigmoid(sal[:, :, o]).cpu().numpy(),
-                    _class_targets(y, classes, aux, name, freqs),
+                    _class_targets(y, classes, aux, name, freqs, dev),
                 )
     model.train()
     p = np.concatenate(pres_parts) >= 0.5  # (B, T, K)
@@ -877,10 +885,7 @@ def train(
                 else:
                     # the same, with the frames and cells that are neither one nor the other
                     # left out, and the onset maps (every frame: a start comes out of nothing)
-                    tg = {
-                        k: torch.from_numpy(v).to(dev)
-                        for k, v in _all_targets(f0, classes, aux, freqs, onsets).items()
-                    }
+                    tg = _all_targets(f0, classes, aux, freqs, onsets, dev)
                     bce = F.binary_cross_entropy_with_logits
                     loss_p = (
                         bce(pres[..., :nk], tg["pres"], reduction="none") * tg["pres_w"]
