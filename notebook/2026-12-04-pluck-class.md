@@ -50,3 +50,60 @@ and a first smoke test of it. No model here is meant for use.
 Not done: external plucked-note datasets, the model report (`inspect-model`) and the
 fixed-point simulation on a model with the class (neither tried), a `pluck` example with
 a whistle or hum in it (the classes are still one per example), and anything on dirk.
+
+## 2. Onset outputs for whistles and hums, and the display (same day)
+
+Asked for by the owner: every class gets an onset output and the manager shows it.
+
+- `--onsets whistle,hum` / `--onsets all` (`TrainConfig.onsets`; "onset outputs" on the
+  Models page). For a class with one pitch per frame the target is where the tracker would
+  start an event: the sound comes in after 3 frames without it, or the pitch jumps by more
+  than 1.5 semitones between two frames (`_mono_onsets`). A return after a shorter gap and
+  a sound already on in the first frame are left out of the loss. `whistle_onset_f1` etc.
+  are reported outside the mean that picks a checkpoint.
+- The `learned` detector reports the peaks of every onset map over `onset_threshold` as
+  (time, Hz, probability) in `DetectorOutput.onsets`; it uses them only for `pluck`.
+- Data and Live pages: a short vertical tick per peak on the filtered spectrogram, in a
+  pale shade of the kind's colour, brighter the surer; the heading above the spectrogram
+  counts them per kind.
+
+## 3. What has been run
+
+Nothing to the end. I started a 30-epoch run on synthetic notes only on the Mac (`--mix
+pretrain`, no external data, `harmonic` arch, 100 steps an epoch); the owner stopped it:
+training, smoke runs included, belongs on lgn9. What it showed before that:
+
+- First start (onset output for `pluck` only), 7 epochs: val `pluck_f1` 0.00, 0.00, 0.20,
+  0.41, 0.43, ..., onset F1 0.42 at epoch 5, loss 3.6 -> 0.57. It learns; where it ends up
+  is not known.
+- Second start (`--onsets all`), 3 epochs: used only to look at the display. With the
+  detector's thresholds turned down (onset 0.03, note 0.2) it reported two `pluck` events
+  on chord `cf611e345691` at 295 and 393 Hz starting at 1.23 s (labelled: 296.4 and
+  397.6 Hz at 1.19 s), and 23 onset peaks at 1.17-1.21 s near 403 Hz, all under 0.25.
+  One clip of an instrument it never heard, thresholds chosen after looking: an anecdote.
+
+lgn9 could not be reached from the Mac that evening (ssh timed out). To run there once it
+can (checkout `~/projects/whistle-house`, one free GPU, tmux window `train`, under
+`scripts/train-forever.sh`; the kalimba clips have to be copied into its `data/recordings`
+from dirk first):
+
+```bash
+# 1. does the class learn, with real whistles / hums / speech around it?
+.venv/bin/whistle-house train-detector --pipeline hum-log --arch harmonic_long \
+  --add-classes pluck --onsets all --aux speech --mix pretrain --augment room-gate \
+  --external all --name pluck-pretrain --epochs 60 --steps-per-epoch 500 --workers 16
+# 2. the owner's clips (single notes only are used)
+.venv/bin/whistle-house train-detector --pipeline hum-log --init-from pluck-pretrain \
+  --mix finetune --augment room-mic-gate --external all --keep last --patience 0 \
+  --epochs 20 --steps-per-epoch 100 --name pluck-ft --workers 16
+# 3. score both on the recordings: the pretrain has never heard the kalimba
+.venv/bin/python notebook/scripts/2026-12-04-pluck-class/eval_recordings.py data pluck-pretrain
+.venv/bin/python notebook/scripts/2026-12-04-pluck-class/eval_recordings.py data pluck-ft
+```
+
+The numbers that matter: on the pretrain (an unheard instrument), notes found on the
+single-note clips and the chords, and events that are no note; then the same after the
+fine-tune on the chords and melodies, which are never trained on. And what the whistle
+and hum outputs do on kalimba clips with the class there (the deployed model reports 32
+of 92 notes as whistles or hums).
+
