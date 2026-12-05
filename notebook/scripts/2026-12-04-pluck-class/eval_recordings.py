@@ -5,7 +5,8 @@ of a data directory and compares its `pluck` events with the labeller's notes
 (data/pluck_labels.py): an event is a note when its pitch is within 50 cents and its start
 within 60 ms. Events at a tone the labeller left unsure or called ringing along are counted
 apart from the plainly false ones. Single-note clips, chords (notes field "chord") and the
-longer clips are reported separately.
+longer clips are reported separately, single-note clips of the train split (which a fine-tune
+on the mic clips has heard; chords and longer clips are never trained on) apart from the rest.
 Usage: eval_recordings.py <data dir> <checkpoint name> [detector param=value ...]"""
 
 import json
@@ -32,7 +33,7 @@ spec = PipelineSpec(
     chunk_size=4096,
 )
 cents = lambda a, b: abs(1200 * np.log2(a / b))  # noqa: E731
-groups: dict[str, list] = {"single": [], "chord": [], "long": []}
+groups: dict[str, list] = {"single, train": [], "single, held out": [], "chord": [], "long": []}
 late, other_kinds = [], 0
 for r in sorted(recs, key=lambda r: r.created):
     c = labels[r.id]
@@ -59,7 +60,10 @@ for r in sorted(recs, key=lambda r: r.created):
     again = sum(near(e, c.notes) for e in rest)  # a second event at a note's pitch
     ring = sum(near(e, doubt) and not near(e, c.notes) for e in rest)
     partial = sum(near(e, part) and not near(e, c.notes + doubt) for e in rest)
-    kind = "chord" if r.notes == "chord" else "single" if r.duration < 8 and len(c.notes) == 1 else "long"
+    single = r.duration < 8 and len(c.notes) == 1 and not c.unsure
+    kind = "chord" if r.notes == "chord" else "long" if not single else "single, train"
+    if kind == "single, train" and r.split != "train":
+        kind = "single, held out"
     groups[kind].append((len(c.notes), found, again, ring, partial, len(rest) - again - ring - partial, r.id))
 print(f"{sys.argv[2]} {params}: {len(recs)} recordings")
 for kind, rows in groups.items():
@@ -68,7 +72,7 @@ for kind, rows in groups.items():
     a = np.array([row[:6] for row in rows])
     exact = sum(row[0] == row[1] and sum(row[2:6]) == 0 for row in rows)
     print(
-        f"  {kind:6s} {len(rows):2d} clips: notes found {a[:, 1].sum()} of {a[:, 0].sum()}; "
+        f"  {kind:16s} {len(rows):2d} clips: notes found {a[:, 1].sum()} of {a[:, 0].sum()}; "
         f"clips with every note and nothing else {exact}; other events: {a[:, 2].sum()} a note's "
         f"pitch again, {a[:, 3].sum()} at an unsure / ringing tone, {a[:, 4].sum()} at an overtone "
         f"or harmonic, {a[:, 5].sum()} elsewhere"
