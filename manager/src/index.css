@@ -99,6 +99,8 @@ tr.sel, .item.sel { background: #24344a; }
 .spec .ev.active { stroke-dasharray: 4 3; stroke: #9fd0ff; }
 .spec .ev.kind-hum { stroke: #35e0d0; }
 .spec .ev.active.kind-hum { stroke: #a5f3ec; }
+.spec .ev.kind-pluck { stroke: #ff7ad9; }
+.spec .ev.active.kind-pluck { stroke: #ffc2ee; }
 .spec .pitch { fill: none; stroke: #4be08a; stroke-width: 2; stroke-dasharray: 6 3; }
 .spec .label-note line { stroke: #4be08a; stroke-width: 2; }
 .spec .label-note.unsure line { stroke: #ffb347; stroke-dasharray: 5 3; }
@@ -107,9 +109,14 @@ tr.sel, .item.sel { background: #24344a; }
 .spec .score { fill: none; stroke: #4cc38a; stroke-width: 1.5; opacity: 0.9; }
 .spec .score.kind-whistle { stroke: #5aa9ff; }
 .spec .score.kind-hum { stroke: #35e0d0; }
+.spec .score.kind-pluck { stroke: #ff7ad9; }
+.spec .onset { stroke: #d5e8ff; stroke-width: 2; }
+.spec .onset.kind-hum { stroke: #c9fbf5; }
+.spec .onset.kind-pluck { stroke: #ffd6f3; }
 .spec .score.kind-speech { stroke: #d6b3ff; stroke-dasharray: 3 2; }
 .kind-whistle-text { color: #5aa9ff; }
 .kind-hum-text { color: #35e0d0; }
+.kind-pluck-text { color: #ff7ad9; }
 .kind-speech-text { color: #d6b3ff; }
 .spec .playhead { stroke: white; stroke-width: 1; }
 .spec .seg { fill: rgba(255, 255, 255, 0.08); }

@@ -153,6 +153,8 @@ export function Models() {
     augment: 'v1',
     keep: 'best',
     speech_head: false,
+    pluck: false,
+    onsets: false,
     external: [] as string[],
     init_from: '',
     workers: 2,
@@ -251,6 +253,22 @@ export function Models() {
             />{' '}
             speech head
           </label>
+          <label title="Also detect plucked or struck notes that ring (a kalimba, pizzicato): a third kind, 'pluck', whose notes can sound several at once (chords) and which gets an onset output, so that a note plucked again while it rings is two notes. Trained on the single-note 'kalimba' / 'pluck' recordings and on synthetic notes of invented instruments. Needs a harmonic model on a log-frequency pipeline (stft_log). When fine-tuning, the class is added to a checkpoint that lacks it.">
+            <input
+              type="checkbox"
+              checked={form.pluck}
+              onChange={(e) => setForm({ ...form, pluck: e.target.checked })}
+            />{' '}
+            plucked notes
+          </label>
+          <label title="Give every kind an onset output: a map over the frequency bins that says where a note starts and at which pitch. Plucked notes always have one (the detector starts a note there and tells a note plucked again from one that rings on). For whistles and hums the detector does not use it yet; the spectrograms on the Live and Data pages draw it as short ticks. When fine-tuning, the outputs are added to a checkpoint that lacks them.">
+            <input
+              type="checkbox"
+              checked={form.onsets}
+              onChange={(e) => setForm({ ...form, onsets: e.target.checked })}
+            />{' '}
+            onset outputs
+          </label>
           <label title="small: the ~7k-parameter causal whistle model for the Pi. large: a ~190k-parameter whistle reference model with lookahead, to see how well detection can be done. harmonic: whistles + hums (~31k parameters); needs a pipeline with a log-frequency transform (stft_log) and no noise_floor filter, which swallows held hums. harmonic_deep: the same with twice the blocks (~60k parameters, 1.45 s of context instead of 0.73 s), about twice the cost. harmonic_long: 12 blocks (~75k parameters) with 2.9 s of context and 0.37 s of lookahead instead of 0.14 s, so its events arrive later (set the recognizer's settle_s to 0.5); trains on 4.5 s windows, so it needs more memory per batch. Ignored when fine-tuning (the checkpoint's architecture is kept).">
             model{' '}
             <select value={form.arch} onChange={(e) => setForm({ ...form, arch: e.target.value })} disabled={!!form.init_from}>
@@ -333,6 +351,8 @@ export function Models() {
                     init_from: form.init_from || undefined,
                     wandb_project: form.wandb_project || undefined,
                     aux: form.speech_head ? ['speech'] : [],
+                    add_classes: form.pluck ? ['pluck'] : [],
+                    onsets: form.onsets ? ['all'] : [],
                     quant: form.init_from ? form.quant : '',
                   }),
                 )

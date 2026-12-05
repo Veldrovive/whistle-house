@@ -81,10 +81,14 @@ src/whistle_house/
     filters/adaptive_gate.py  several profiles (quiet, fridge, fan...): a Bayes filter tracks
                               which one is on per frame and gates with it (see "Adaptive gate")
     detectors/common.py  ContourTracker (links per-frame pitch candidates into notes),
-                         drop_harmonics (which peaks of a frame are overtones)
+                         drop_harmonics (which peaks of a frame are overtones),
+                         RingingTracker (kind `pluck`: several notes at once, each started
+                         by an onset; an onset on a ringing note = plucked again)
     detectors/peak_tracker.py  heuristic baseline (also auto-labels clean whistle pitch)
     detectors/learned.py       WhistleNet-backed detector (torch, lazy import): one tracker per
-                               kind the checkpoint detects (whistle, hum), true streaming;
+                               kind the checkpoint detects (whistle, hum, pluck), true
+                               streaming; `pluck` = every peak of its pitch map + the
+                               model's onset map (`note_threshold`, `needs_onset`);
                                `speech_hold_s`: hums held back while / after speech (needs a
                                checkpoint with a speech output)
     recognizers/score_align.py    tunes written as sheet music: aligns the score to the pitch
@@ -102,6 +106,7 @@ src/whistle_house/
     augment.py       mix_at_snr, gain/EQ/reverb/saturate, random_channel + room_reverb (the `room`
                      recipe), synth_background (steady room noise + mains hum / fan tones, the
                      `*-gate` recipes), synth_whistle, synth_hum, synth_pseudo_speech,
+                     synth_pluck (one ringing note: a tine or a string),
                      labelled-clip augmentation (splice_notes, warp_clip, reverse/envelope)
     perform.py       simulated performances of a Score (key, tempo, slides, sloppiness) as a
                      pitch curve -> events through the real ContourTracker; for recognizer tests.
@@ -111,7 +116,10 @@ src/whistle_house/
                      label column per class), MIX_PRESETS / HUM_MIX_PRESETS (what is in an
                      example), AUGMENT_PRESETS (the channel and room it goes through; the
                      `*-gate` ones also gate half of the examples, see "Gated examples"),
-                     speech_labels (frame labels for the presence-only `speech` output)
+                     speech_labels (frame labels for the presence-only `speech` output),
+                     POLY_CLASSES (`pluck`): notes that ring, labels with several pitches
+                     per frame + onsets + tones to ignore (`poly_labels`, `poly_columns`),
+                     examples mixed from single-note clips / synthetic instruments
     pluck_labels.py  note labels for clips of notes that ring (`kalimba`, `pluck`): steady
                      decaying tones grouped into plucks, no tuning goes in; numpy / scipy
                      only, cached per clip (see "Plucked-note labels")
@@ -119,8 +127,11 @@ src/whistle_house/
   external/          external datasets: base.py (download/prepare/manifest framework),
                      datasets.py (mlend_whistles, mlend_hums, musan, esc50, demand)
   ml/                model.py (WhistleNet, causal CNN; HarmonicStack input; ARCHS small/large/harmonic/harmonic_deep/harmonic_long;
-                     `aux` = presence-only outputs such as speech, `add_aux` puts one on an old checkpoint),
-                     train.py (training loop, per-class metrics, status json, resume state),
+                     `aux` = presence-only outputs such as speech, `add_aux` puts one on an old checkpoint;
+                     `onsets` = an onset map per class whose notes ring, `add_classes` puts
+                     a class on an old checkpoint),
+                     train.py (training loop, per-class metrics, status json, resume state;
+                     multi-pitch and onset targets for `pluck`),
                      tracking.py (optional Weights & Biases logging),
                      export.py (ONNX export of a checkpoint + OnnxStream, the torch-free
                      runtime behind the learned detector's `onnx` backend),
@@ -149,7 +160,9 @@ tests/               pytest: transform parity (v1 + librosa), pipeline, tunes, n
                      overtone rejection (test_overtones.py), written tunes against simulated
                      performances (test_score_align.py), plucked performances, chords and
                      exact pitch on onsets (test_onsets.py), plucked-note labeller on
-                     synthetic tines (test_pluck_labels.py), model report (test_inspect.py),
+                     synthetic tines (test_pluck_labels.py), the `pluck` class: labels,
+                     onset output, targets, chord decoding (test_pluck_training.py),
+                     model report (test_inspect.py),
                      ONNX export == torch + thread limit (test_onnx.py),
                      mic watchdog (test_engine_watchdog.py), adaptive_gate (test_adaptive_gate.py),
                      speech output + speech hold (test_speech_head.py),
@@ -184,6 +197,9 @@ uv run whistle-house train-detector --mix finetune --augment room-mic --keep las
   --epochs 20 --steps-per-epoch 100 --init-from <pretrain> ...   # the mic fine-tune
 uv run whistle-house train-detector ... --augment room-gate   # (fine-tune: room-mic-gate) for
                                                # a model used behind spectral_gate / adaptive_gate
+uv run whistle-house train-detector ... --add-classes pluck   # + plucked notes (kalimba,
+                                               # pizzicato): chords, an onset output; with
+                                               # --init-from the class is added to the checkpoint
 uv run whistle-house train-detector ... --aux speech   # + a speech output (presence only); the
                                                # learned detector's speech_hold_s uses it
 uv run whistle-house train-detector ... --activation relu --width 16   # a new model for a
@@ -412,7 +428,46 @@ with different flags than it had (look at the pane for the last command line).
   labels every clip of that label (0.6 s per clip on a Mac; in two worker processes, so
   the live engine's thread is left alone: on dirk 36 s for the 58 kalimba clips with the
   service live and the engine running throughout, 12 ms per request once cached). Nothing trains on these labels
-  yet. Known gap: a loud sound over a ringing note cuts it in two (module docstring).
+  Known gap: a loud sound over a ringing note cuts it in two (module docstring).
+* **The `pluck` class** (`--add-classes pluck`, the "plucked notes" box on the Models page;
+  2026-12-04, notebook `2026-12-04-pluck-class.md`). The third class, for notes that ring:
+  several pitches per frame and an onset output. The owner's requirements: no reliance on
+  an instrument's exact notes, a kalimba never heard before must work, chords on any
+  instrument.
+  *Labels* (`POLY_CLASSES`, `poly_labels`, `poly_columns` in `data/training.py`): the class's
+  own label column holds 1 / 0 / -1 (a note sounds / nothing / only things that are neither)
+  and 28 more columns at the end of the label array hold 8 note pitches, a flag per pitch
+  on the frame its note starts, and 12 pitches to leave out of the loss. A note counts as
+  sounding until it has died away by 15 dB (`pluck_sustain_db`, at least 0.15 s); its tail
+  and every tone that rings along are ignored, not called silence. Recipes without the
+  class generate what they did before.
+  *Examples* (`ExampleGenerator._pluck_notes`): a run of plucks of one instrument, each 1-3
+  notes within 30 ms, 0.12-1.5 s apart, 15% of them on a note still ringing (stopped
+  first, then plucked: where the onset output learns "again"). Notes come from the mic
+  clips with exactly one certain note (`_mic_plucks`; chords and melodies are never
+  training material, they are the test), all played at one other speed per example
+  (`p_pluck_shift`, +-7 semitones: another instrument, in tune with itself), or from
+  `augment.synth_pluck` on an instrument invented per example (5-12 pitches on no grid,
+  its own decay law, tines or strings). `PLUCK_MIX` splits the class's share between the
+  two: `pretrain` is all synthetic, `mic` 60% mic, `finetune` 35%. A pluck example holds no
+  whistle or hum (one class per example, as before). No external plucked notes yet.
+  *Model* (`ml/model.py`): `WhistleNetConfig.onsets` = classes with an onset map, stacked
+  after the pitch maps (salience is (B, T, K + O, F); same 1x1 convolution, so ONNX export
+  and the fixed-point simulation see one more channel). `add_classes` puts the class on a
+  checkpoint without changing its other outputs.
+  *Training* (`ml/train.py`): pitch target = a bump per sounding note, judged in frames
+  where a note sounds and away from ignored pitches; onset target = a bump at the pitch in
+  the frame a note starts (half of one either side), judged in every frame (summed over
+  the bins, `onset_pos_weight` 3) except where an ignored tone begins. Metrics:
+  `pluck_precision` / `_recall` / `_f1` count pitch peaks per frame against the notes
+  (the F1 is part of the mean that picks a checkpoint), `pluck_overtone_rate` = false
+  peaks on an overtone or harmonic of a note, `pluck_onset_*` the note starts.
+  *Detector* (`learned`, `common.RingingTracker`): for `pluck`, every peak of the pitch
+  map over `note_threshold` (0.5) is a candidate; a note starts only where the onset map
+  fires (`needs_onset`, `onset_threshold` 0.5), lasts while its pitch is there, and an
+  onset at the pitch of a note 5 frames old ends it and starts the next. One event per
+  note, as `score_align`'s `onset_kinds` expects; notes still ringing are in `active`.
+  Not tried on a model with the class: `inspect-model`, `--quant int8`, the Pi.
 * **Hums (first 6 clips, MacBook mic, one low voice):** f0 82-190 Hz. The fundamental is the
   strongest harmonic in most frames, h2 is 1-9 dB below, h3 -10…-16 dB, h4+ ≤ -25 dB; 75-90%
   of the energy is below 300 Hz, so `stft_mel`'s default range drops what carries the pitch

@@ -286,6 +286,7 @@ class LiveEngine:
         filt_blocks: list[FrameBlock] = []
         scores: list[np.ndarray] = []
         kind_scores: dict[str, list[np.ndarray]] = {}
+        onsets: dict[str, list] = {}  # kind -> [time, hz, probability] of the onset output
         events: list[dict] = []
         active: list[dict] = []
         filter_state: dict[int, dict] = {}  # filter index -> accumulated telemetry
@@ -313,6 +314,10 @@ class LiveEngine:
                 scores.append(fs if fs is not None else np.zeros(r.filtered.n_frames, np.float32))
                 for kind, ks in (r.detection.kind_scores or {}).items():
                     kind_scores.setdefault(kind, []).append(ks)
+                for kind, marks in (r.detection.onsets or {}).items():
+                    onsets.setdefault(kind, []).extend(
+                        [round(t, 3), round(hz, 1), round(p, 2)] for t, hz, p in marks
+                    )
                 events += [e.to_json() for e in r.detection.events]
                 active = [e.to_json() for e in r.detection.active]
                 merge_filter_state(filter_state, r.filter_state)
@@ -331,6 +336,7 @@ class LiveEngine:
                             "kind_scores": {
                                 k: np.concatenate(v).tolist() for k, v in kind_scores.items()
                             },
+                            "onsets": onsets,
                             "events": events,
                             "active": active,
                             "filter_state": list(filter_state.values()),
@@ -339,7 +345,7 @@ class LiveEngine:
                     )
                 if now - last_pub >= self.PUBLISH_INTERVAL_S:
                     raw_blocks, filt_blocks, scores, events = [], [], [], []
-                    kind_scores = {}
+                    kind_scores, onsets = {}, {}
                     filter_state = {}
                     last_pub = now
         except Exception as e:

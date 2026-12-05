@@ -7,6 +7,7 @@ import {
   type EventJson,
   type FilterState,
   type KindScores,
+  type Onsets,
   type LiveConfig,
   type MatchJson,
   type Tune,
@@ -50,6 +51,7 @@ export function Live() {
   const filt = useRef<Buf>({ rows: [], times: [] })
   const scores = useRef<number[]>([])
   const kindScores = useRef<KindScores>({})
+  const onsets = useRef<Onsets>({}) // the model's onset output, kept while it is on screen
   const events = useRef<EventJson[]>([])
   const active = useRef<EventJson[]>([])
   const gates = useRef<GateBuffer[]>([]) // adaptive_gate state per filter, buffered like scores
@@ -79,6 +81,7 @@ export function Live() {
           filt.current = { rows: [], times: [] }
           scores.current = []
           kindScores.current = {}
+          onsets.current = {}
           events.current = []
           gates.current = []
         } else if (msg.type === 'frames') {
@@ -92,6 +95,13 @@ export function Live() {
           kindScores.current = ks
           const t0 = filt.current.times[0] ?? 0
           events.current = events.current.concat(msg.events).filter((e) => e.end >= t0)
+          const marks: Onsets = {}
+          for (const kind of new Set([...Object.keys(onsets.current), ...Object.keys(msg.onsets ?? {})])) {
+            marks[kind] = (onsets.current[kind] ?? [])
+              .concat((msg.onsets ?? {})[kind] ?? [])
+              .filter((m: [number, number, number]) => m[0] >= t0)
+          }
+          onsets.current = marks
           active.current = msg.active
           const keep = filt.current.times.length
           gates.current = ((msg.filter_state ?? []) as FilterState[])
@@ -187,6 +197,7 @@ export function Live() {
           active={view === 'filtered' ? active.current : undefined}
           scores={view === 'filtered' ? scores.current : undefined}
           kindScores={view === 'filtered' ? kindScores.current : undefined}
+          onsets={view === 'filtered' ? onsets.current : undefined}
           height={300}
         />
       ) : (

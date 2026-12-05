@@ -243,6 +243,17 @@ export function AnalysisView({
             <span className="muted small">
               {res.pipeline.filters.map((f) => f.name).join(' → ') || 'no filters'} ·{' '}
               {res.pipeline.detector.name} · {res.events.length} events
+              {res.onsets && Object.keys(res.onsets).length > 0 && (
+                <span title="The model's onset output: where it takes a note of each kind to start, at which pitch. Drawn as short vertical ticks in a pale shade of the kind's colour, brighter the surer it is. For plucked notes the detector starts a note there; for whistles and hums it is only shown.">
+                  {' · onset output: '}
+                  {Object.entries(res.onsets).map(([kind, marks], i) => (
+                    <span key={kind} className={`kind-${kind}-text`}>
+                      {i > 0 && ', '}
+                      {kind} {marks.length}
+                    </span>
+                  ))}
+                </span>
+              )}
             </span>
           </h4>
           <Spectrogram
@@ -255,6 +266,7 @@ export function AnalysisView({
             notes={res.matches.flatMap((m) => m.meta?.notes ?? [])}
             scores={res.scores}
             kindScores={res.kind_scores}
+            onsets={res.onsets}
             playhead={playhead}
             onSeek={seek}
           />

@@ -16,6 +16,18 @@ until ``speech_hold_s`` after it was last heard, those kinds get no pitch candid
 note of theirs still sounding when speech is confirmed is dropped. The speech score is
 reported in ``kind_scores["speech"]`` either way.
 
+A kind whose notes ring (``pluck``: a kalimba tine, a plucked string) is read differently.
+Several notes sound at once, so every peak of its pitch map above ``note_threshold`` is a
+candidate, not only the highest; and a note is one pitch from its start, so the model's
+onset map for the kind (a checkpoint trained with it has one) says where a note begins:
+with ``needs_onset`` a note only starts at an onset, and an onset at the pitch of a note
+still ringing ends it and starts the next (the same note plucked again). Each note is one
+event (``common.RingingTracker``), which is what ``score_align`` expects of such kinds.
+
+A checkpoint can have an onset map for its other kinds too (``train-detector --onsets``).
+Whistle and hum notes are still found from their pitch alone; every onset map's peaks over
+``onset_threshold`` are reported in ``DetectorOutput.onsets`` for the manager to draw.
+
 Frames go through the model once (``WhistleNet.forward_stream`` keeps the few past frames each
 layer needs), so the cost per chunk does not grow with the model's receptive field.
 
@@ -37,7 +49,13 @@ import numpy as np
 from pydantic import Field
 
 from whistle_house.stages.base import StageConfig, StageContext, WhistleDetector, register
-from whistle_house.stages.detectors.common import ContourTracker, refine_peak
+from whistle_house.stages.detectors.common import (
+    RINGING_KINDS,
+    ContourTracker,
+    RingingTracker,
+    refine_peak,
+    salience_candidates,
+)
 from whistle_house.types import DetectorOutput, FrameBlock, WhistleEvent
 
 log = logging.getLogger(__name__)
@@ -59,6 +77,7 @@ class _TorchBackend:
         self.frontend: dict = ck["frontend"]
         self.classes: tuple[str, ...] = tuple(self.model.cfg.classes)
         self.aux: tuple[str, ...] = tuple(self.model.cfg.aux)
+        self.onsets: tuple[str, ...] = tuple(self.model.cfg.onsets)
         self.lookahead: int = self.model.cfg.lookahead
         self.n_bins: int = self.model.cfg.n_bins
 
@@ -103,6 +122,22 @@ class LearnedDetector(WhistleDetector):
             default_factory=list,
             description="Kinds of sound to report, of those the checkpoint detects (whistle, "
             "hum). Empty = all of them",
+        )
+        note_threshold: float = Field(
+            0.5,
+            description="Kinds whose notes ring (pluck): pitch probability above which a "
+            "pitch is a sounding note. Several can sound at once",
+        )
+        onset_threshold: float = Field(
+            0.5,
+            description="Onset probability that counts as the start of a note: a pluck, for "
+            "kinds whose notes ring. For the other kinds (a checkpoint trained with --onsets) "
+            "it only decides what is drawn on the spectrogram",
+        )
+        needs_onset: bool = Field(
+            True,
+            description="Kinds whose notes ring: a note only starts where the model's onset "
+            "output fires (ignored for a checkpoint without one). Off: any new pitch is a note",
         )
         speech_hold_s: float = Field(
             0.0,
@@ -178,8 +213,18 @@ class LearnedDetector(WhistleDetector):
                 "(train with --aux speech, or set speech_hold_s to 0)"
             )
         self._held = {k for _, k in self.kinds if k in config.speech_holds}
-        self.trackers = {
-            k: ContourTracker(
+        # salience channel of each kind's onset map (after the classes), where there is one
+        onsets = tuple(getattr(self.backend, "onsets", ()))
+        self._onset = {k: len(self.classes) + onsets.index(k) for _, k in self.kinds if k in onsets}
+        self.trackers: dict[str, ContourTracker | RingingTracker] = {
+            k: RingingTracker(
+                max_gap_frames=config.max_gap_frames,
+                min_duration_s=config.min_duration_s,
+                needs_onset=config.needs_onset and k in self._onset,
+                kind=k,
+            )
+            if k in RINGING_KINDS
+            else ContourTracker(
                 config.max_jump_semitones, config.max_gap_frames, config.min_duration_s, kind=k
             )
             for _, k in self.kinds
@@ -192,6 +237,8 @@ class LearnedDetector(WhistleDetector):
         self._state = self.backend.init_state()
         self._skip = self.lookahead  # causal outputs still to drop (they predate frame 0)
         self._times: list[float] = []  # times of frames whose prediction has not come out yet
+        # peaks of each kind's onset output since the last block: (time, hz, probability)
+        self._marks: dict[str, list[tuple[float, float, float]]] = {k: [] for k in self._onset}
         self._speech_since: float | None = None  # start of the current run of speech frames
         self._hold_until = -np.inf  # held kinds get no candidates up to this time
         self._axis = self.ctx.axis
@@ -200,8 +247,9 @@ class LearnedDetector(WhistleDetector):
         return ((values - self.mean) / self.std).astype(np.float32)[None]
 
     def infer(self, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """(T, F) -> presence prob (T, K + A), salience prob (T, K, F) for the model's K classes
-        (``self.classes``; then its presence-only outputs), aligned with the input frames. Stateless (offline): one causal pass
+        """(T, F) -> presence prob (T, K + A), salience prob (T, K + O, F) for the model's K
+        classes (``self.classes``; then its presence-only outputs; then its onset maps),
+        aligned with the input frames. Stateless (offline): one causal pass
         from a fresh state over the input plus ``lookahead`` frames of zeros (as
         ``WhistleNet.forward`` does), with the first ``lookahead`` outputs dropped."""
         la = self.lookahead
@@ -236,7 +284,18 @@ class LearnedDetector(WhistleDetector):
                 tracker = self.trackers[kind]
                 thr = c.off_threshold if tracker.tracks else c.on_threshold
                 cands = []
-                if p[i] >= thr and not (kind in self._held and t <= self._hold_until):
+                present = p[i] >= thr and not (kind in self._held and t <= self._hold_until)
+                starts: list[tuple[float, float]] = []
+                if kind in self._onset:  # where the model says a note of this kind starts
+                    on = s[self._onset[kind]]
+                    starts = salience_candidates(on, self._axis, c.onset_threshold, 12)
+                    self._marks[kind] += [(float(t), hz, prob) for hz, prob in starts]
+                if isinstance(tracker, RingingTracker):  # every pitch that sounds, and plucks
+                    if present:
+                        cands = salience_candidates(s[i], self._axis, c.note_threshold, 12)
+                    events.extend(tracker.step(float(t), cands, [hz for hz, _ in starts]))
+                    continue
+                if present:
                     b = int(np.argmax(s[i]))
                     cands = [(self._axis.bin_to_hz(refine_peak(s[i], b)), float(p[i]))]
                 events.extend(tracker.step(float(t), cands))
@@ -265,7 +324,12 @@ class LearnedDetector(WhistleDetector):
             frame_scores=frame_scores,
             active=[e for tr in self.trackers.values() for e in tr.active()],
             kind_scores=kind_scores,
+            onsets=self._take_marks(),
         )
+
+    def _take_marks(self) -> dict[str, list[tuple[float, float, float]]] | None:
+        marks, self._marks = self._marks, {k: [] for k in self._onset}
+        return marks or None
 
     def flush(self) -> list[WhistleEvent]:
         events: list[WhistleEvent] = []

@@ -75,6 +75,8 @@ class OnnxStream:
         self.classes: tuple[str, ...] = tuple(self.arch["classes"])
         # presence-only outputs (e.g. "speech"): presence columns after the classes
         self.aux: tuple[str, ...] = tuple(self.arch.get("aux", ()))
+        # classes with an onset map: salience channels after the classes
+        self.onsets: tuple[str, ...] = tuple(self.arch.get("onsets", ()))
         self.lookahead: int = int(self.arch["lookahead"])
         self.n_bins: int = int(self.arch["n_bins"])
         inputs = self.session.get_inputs()
@@ -89,7 +91,8 @@ class OnnxStream:
         self, x: np.ndarray, state: list[np.ndarray]
     ) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
         """Next frames of a stream. x: (1, T, F) normalised float32. Returns presence (T, K + A)
-        and salience (T, K, F) probabilities, delayed by ``lookahead`` frames, + the new state."""
+        and salience (T, K + O, F) probabilities, delayed by ``lookahead`` frames, + the new
+        state."""
         feed = {self._x: x, **{name: s for (name, _), s in zip(self._states, state, strict=True)}}
         pres, sal, *new_state = self.session.run(None, feed)
         return pres[0], sal[0], new_state

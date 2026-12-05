@@ -157,3 +157,131 @@ def salience_candidates(
     idx = np.flatnonzero(interior) + 1
     idx = idx[np.argsort(frame[idx])[::-1][:max_candidates]]
     return [(axis.bin_to_hz(refine_peak(frame, int(i))), float(frame[i])) for i in idx]
+
+
+# Kinds whose notes ring: several pitches at once, each note one pitch from its onset on
+# (data/training.POLY_CLASSES are the classes trained that way).
+RINGING_KINDS = ("pluck",)
+
+
+class RingingTracker:
+    """Notes that ring (kind ``pluck``): several at once, each at one pitch, each started
+    by an onset.
+
+    Per frame it takes the pitch candidates of the frame and the pitches at which a note
+    starts in it (the model's onset output). A candidate continues the live note at its
+    pitch (within ``same_semitones``); one at a free pitch starts a note, with
+    ``needs_onset`` only when an onset was seen at that pitch in this frame or the
+    ``onset_wait`` frames before. An onset at the pitch of a live note that has lasted
+    ``refractory`` frames ends it and starts the next one: the same note plucked again.
+    An event starts at its onset and ends when the pitch has been gone for more than
+    ``max_gap_frames``; notes shorter than ``min_duration_s`` are dropped."""
+
+    def __init__(
+        self,
+        same_semitones: float = 0.7,
+        max_gap_frames: int = 3,
+        min_duration_s: float = 0.08,
+        needs_onset: bool = True,
+        onset_wait: int = 4,
+        refractory: int = 5,
+        min_points_active: int = 3,
+        kind: str = "pluck",
+    ):
+        self.kind = kind
+        self.same = same_semitones
+        self.max_gap = max_gap_frames
+        self.min_duration = min_duration_s
+        self.needs_onset = needs_onset
+        self.onset_wait = onset_wait
+        self.refractory = refractory
+        self.min_points_active = min_points_active
+        self.reset()
+
+    def reset(self) -> None:
+        self.tracks: list[_Track] = []
+        self._age: list[int] = []  # frames since each track began
+        self._pending: list[list] = []  # onsets not yet used: [hz, time, frames waited]
+
+    def _finish(self, tr: _Track) -> WhistleEvent | None:
+        if tr.points[-1].t - tr.points[0].t < self.min_duration:
+            return None
+        return WhistleEvent(
+            start=tr.points[0].t,
+            end=tr.points[-1].t,
+            contour=list(tr.points),
+            confidence=float(np.mean([p.strength for p in tr.points])),
+            kind=self.kind,
+        )
+
+    def step(
+        self, t: float, candidates: list[tuple[float, float]], onsets: list[float]
+    ) -> list[WhistleEvent]:
+        finished: list[WhistleEvent] = []
+        near = lambda a, b: abs(semitones(a, b)) <= self.same
+        for hz in onsets:
+            if not any(near(hz, o[0]) for o in self._pending):  # one onset lasts a few frames
+                self._pending.append([hz, t, 0])
+        # the same note plucked again: an onset at the pitch of a note that is not new
+        for i, tr in enumerate(self.tracks):
+            hit = next((o for o in self._pending if o[2] == 0 and near(o[0], tr.last_hz)), None)
+            if hit is not None and self._age[i] >= self.refractory:
+                if ev := self._finish(tr):
+                    finished.append(ev)
+                self.tracks[i], self._age[i] = _Track([]), 0
+            elif hit is not None:
+                self._pending.remove(hit)  # still the onset this note began with
+        used: set[int] = set()
+        alive, ages = [], []
+        for tr, age in zip(self.tracks, self._age, strict=True):
+            ref = tr.last_hz if tr.points else None
+            best = None
+            for ci, (hz, _) in enumerate(candidates):
+                if ci in used or ref is None or not near(hz, ref):
+                    continue
+                if best is None or abs(semitones(hz, ref)) < abs(
+                    semitones(candidates[best][0], ref)
+                ):
+                    best = ci
+            if ref is None:
+                continue  # ended by a new pluck: its successor starts below
+            if best is None:
+                tr.missed += 1
+                if tr.missed > self.max_gap:
+                    if ev := self._finish(tr):
+                        finished.append(ev)
+                    continue
+            else:
+                used.add(best)
+                tr.points.append(ContourPoint(t, *candidates[best]))
+                tr.missed = 0
+            alive.append(tr)
+            ages.append(age + 1)
+        for ci, (hz, strength) in enumerate(candidates):
+            if ci in used:
+                continue
+            hit = next((o for o in self._pending if near(o[0], hz)), None)
+            if hit is None and self.needs_onset:
+                continue
+            start = [ContourPoint(hit[1], hz, strength)] if hit is not None and hit[1] < t else []
+            if hit is not None:
+                self._pending.remove(hit)
+            alive.append(_Track([*start, ContourPoint(t, hz, strength)]))
+            ages.append(0)
+        self.tracks, self._age = alive, ages
+        for o in self._pending:
+            o[2] += 1
+        self._pending = [o for o in self._pending if o[2] <= self.onset_wait]
+        return finished
+
+    def flush(self) -> list[WhistleEvent]:
+        out = [ev for tr in self.tracks if (ev := self._finish(tr))]
+        self.reset()
+        return out
+
+    def active(self) -> list[WhistleEvent]:
+        return [
+            WhistleEvent(tr.points[0].t, tr.points[-1].t, list(tr.points), kind=self.kind)
+            for tr in self.tracks
+            if len(tr.points) >= self.min_points_active
+        ]

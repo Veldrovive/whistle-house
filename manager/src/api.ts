@@ -196,6 +196,10 @@ export type LiveConfig = {
   filter_info?: FilterInfo[]
 }
 
+/** Peaks of a detector's onset output per kind: [time s, Hz, probability]. What the model
+ *  takes for the start of a note; not events. */
+export type Onsets = Record<string, [number, number, number][]>
+
 export type Analysis = {
   pipeline: PipelineSpec
   raw_axis: Axis
@@ -204,6 +208,7 @@ export type Analysis = {
   filtered: EncodedBlock
   scores: number[]
   kind_scores?: KindScores
+  onsets?: Onsets
   events: EventJson[]
   matches: MatchJson[]
 }
@@ -406,6 +411,8 @@ export const api = {
     augment: string
     keep: string
     aux: string[] // presence-only outputs to train as well: 'speech'
+    add_classes?: string[] // classes besides the arch's / checkpoint's own: 'pluck'
+    onsets?: string[] // classes with an onset output besides pluck, or 'all'
     external: string[]
     init_from?: string
     workers: number

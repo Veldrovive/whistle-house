@@ -513,3 +513,76 @@ def synth_pseudo_speech(sr: int, duration: float, rng: np.random.Generator) -> n
     )
     out *= syll.astype(np.float32)
     return out / (np.abs(out).max() + 1e-9) * 0.5
+
+
+# --------------------------------------------------------------------------- plucked notes
+
+
+@dataclass
+class SynthPluck:
+    audio: np.ndarray  # the note from its pluck (sample 0) until it has died away
+    hz: float  # the fundamental
+    rate: float  # dB per second the fundamental dies at
+
+
+def synth_pluck(
+    sr: int,
+    rng: np.random.Generator,
+    hz: float,
+    rate: float,
+    family: str = "tine",
+    max_s: float = 4.0,
+) -> SynthPluck:
+    """One plucked or struck note that rings: partials that start together and die away.
+
+    ``family``:
+      * ``tine`` (a kalimba tine, a bar): the fundamental and one inharmonic overtone at
+        5.3-6.9x that is gone within a few tenths of a second and can be the louder of the
+        two at first (Chapman 2012; the owner's kalimba: 6.5x), sometimes a second one
+        near 17.5x, and weak harmonics at 2x and 3x.
+      * ``string`` (pizzicato, a guitar): harmonics n = 1, 2, ... of amplitude
+        sin(n pi beta) / n^p for a pluck at beta of the string's length, dying faster the
+        higher they are, slightly sharp of n * hz (stiffness).
+    Both get the thump of the pluck: a short burst of low-passed noise. The fundamental has
+    amplitude 1 at the start and dies at ``rate`` dB/s; the note is cut where it is 60 dB
+    down (at most ``max_s``). The label is the fundamental whatever is louder."""
+    rate = max(float(rate), 1.0)
+    n = int(min(max_s, 60.0 / rate + 0.05) * sr)
+    t = np.arange(n) / sr
+    nyq = 0.45 * sr
+
+    def partial(f: float, amp: float, r: float) -> np.ndarray:
+        if f >= nyq:
+            return np.zeros(n)
+        return amp * 10 ** (-r * t / 20) * np.sin(2 * np.pi * f * t + rng.uniform(0, 2 * np.pi))
+
+    x = partial(hz, 1.0, rate)
+    if family == "tine":
+        x += partial(
+            hz * rng.uniform(5.3, 6.9), 10 ** (rng.uniform(-20, 6) / 20), rng.uniform(60, 250)
+        )
+        if rng.random() < 0.5:
+            x += partial(
+                hz * rng.uniform(16.5, 18.5),
+                10 ** (rng.uniform(-40, -15) / 20),
+                rng.uniform(150, 400),
+            )
+        if rng.random() < 0.7:
+            for k in (2, 3):
+                x += partial(k * hz, 10 ** (rng.uniform(-45, -14) / 20), rate * rng.uniform(1, 2))
+    elif family == "string":
+        beta, p = rng.uniform(0.08, 0.4), rng.uniform(1.0, 2.0)
+        stiff, damp = rng.uniform(0, 5e-4), rng.uniform(0.02, 0.2)
+        first = abs(np.sin(np.pi * beta))
+        for k in range(2, 13):
+            amp = abs(np.sin(k * np.pi * beta)) / k**p / first
+            x += partial(k * hz * np.sqrt(1 + stiff * k * k), amp, rate * (1 + damp * k * k))
+    else:
+        raise ValueError(f"unknown family {family!r}")
+    x *= np.clip(t / rng.uniform(0.001, 0.006), 0, 1)  # the pluck's release
+    a = rng.uniform(0.0, 0.95)  # the thump: noise, low-passed, gone in 5-25 ms
+    thump = lfilter([1 - a], [1, -a], rng.standard_normal(n)) * np.exp(
+        -t / rng.uniform(0.005, 0.025)
+    )
+    x += 10 ** (rng.uniform(-35, -8) / 20) * thump / max(float(np.abs(thump).max()), 1e-9)
+    return SynthPluck(x.astype(np.float32), float(hz), rate)

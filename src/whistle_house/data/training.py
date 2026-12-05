@@ -70,6 +70,7 @@ from whistle_house.data.augment import (
     splice_notes,
     synth_background,
     synth_hum,
+    synth_pluck,
     synth_pseudo_speech,
     synth_whistle,
     warp_clip,
@@ -121,6 +122,28 @@ class GeneratorConfig:
     p_mic_hum: float = 0.0
     p_ext_hum: float = 0.0
     p_synth_hum: float = 0.0
+    # Plucked notes (class "pluck": notes that ring, several at once). Only used when "pluck"
+    # is in ``classes``. A pluck example is a run of notes and chords laid over one another,
+    # from single-note mic clips (data/pluck_labels.py: the clips with exactly one certain
+    # note) or from augment.synth_pluck, which invents an instrument per example (pitches on
+    # no scale, its own decay and family). There are no external plucked notes yet.
+    p_mic_pluck: float = 0.0
+    p_synth_pluck: float = 0.0
+    pluck_chord: tuple[float, ...] = (0.65, 0.25, 0.10)  # 1, 2, 3 notes in a pluck
+    pluck_strum_s: float = 0.03  # the notes of a chord start within this of each other
+    pluck_chord_db: float = 20.0  # ... and are up to this much quieter than its first
+    pluck_gap_s: tuple[float, float] = (0.12, 1.5)  # from pluck to pluck (log-uniform)
+    p_pluck_again: float = 0.15  # the next pluck is a note that is still ringing
+    # A note counts as sounding until it has died away by this much (at least 0.15 s). From
+    # there to its end it is neither a note nor silence (left out of the loss), like the
+    # tones that only ring along with a pluck.
+    pluck_sustain_db: float = 15.0
+    # Mic notes are all one instrument: played at another speed they are another one (every
+    # note of an example by the same amount, so it stays in tune with itself). Training
+    # only, like the p_mic_* below.
+    p_pluck_shift: float = 0.0
+    pluck_shift_semitones: tuple[float, float] = (-7.0, 7.0)
+    p_pluck_ring: float = 0.5  # synthetic notes: quieter tones that ring along with a pluck
     # Relative weights when picking an interferer group (missing groups are skipped).
     interferer_weights: dict[str, float] = field(
         default_factory=lambda: {
@@ -214,13 +237,21 @@ class GeneratorConfig:
     def eval_config(self) -> GeneratorConfig:
         """Same mix without the training-only mic-clip augmentation (for validation sets)."""
         return replace(
-            self, p_mic_splice=0.0, p_mic_warp=0.0, p_mic_reverse=0.0, p_mic_envelope=0.0
+            self,
+            p_mic_splice=0.0,
+            p_mic_warp=0.0,
+            p_mic_reverse=0.0,
+            p_mic_envelope=0.0,
+            p_pluck_shift=0.0,
         )
 
     def __post_init__(self) -> None:
         self.classes = tuple(self.classes)
         self.aux = tuple(self.aux)
         self.speech_audible_db = tuple(self.speech_audible_db)  # type: ignore[assignment]
+        self.pluck_chord = tuple(self.pluck_chord)
+        self.pluck_gap_s = tuple(self.pluck_gap_s)  # type: ignore[assignment]
+        self.pluck_shift_semitones = tuple(self.pluck_shift_semitones)  # type: ignore[assignment]
         if set(self.aux) - set(AUX_CLASSES) or len(set(self.aux)) != len(self.aux):
             raise ValueError(f"aux must be chosen from {AUX_CLASSES}, got {self.aux}")
         if self.level_dbfs is not None:
@@ -232,8 +263,75 @@ class GeneratorConfig:
             raise ValueError(f"classes must be chosen from {CLASSES}, got {self.classes}")
 
 
-CLASSES = ("whistle", "hum")  # sounds a detector can be trained on
+CLASSES = ("whistle", "hum", "pluck")  # sounds a detector can be trained on
 AUX_CLASSES = ("speech",)  # presence-only outputs (no pitch): see GeneratorConfig.aux
+# Classes whose notes ring: several pitches per frame, each note starting at an onset. Their
+# labels do not fit in one f0 column: the class's own column holds 1 (a note is sounding) /
+# 0 / -1 (only tones that are neither note nor silence: left out of the loss), and
+# ``POLY_WIDTH`` more columns per such class follow the aux ones (``poly_columns``):
+# ``POLY_NOTES`` pitches in Hz (0 = free), a flag per pitch on the frame its note starts,
+# and ``POLY_IGNORE`` pitches in Hz to leave out of the loss (a note's dying tail, a tone
+# ringing along with a pluck).
+POLY_CLASSES = ("pluck",)
+POLY_NOTES, POLY_IGNORE = 8, 12
+POLY_WIDTH = 2 * POLY_NOTES + POLY_IGNORE
+
+
+def label_width(classes: tuple[str, ...], aux: tuple[str, ...] = ()) -> int:
+    """Columns of an example's label array for these outputs."""
+    return len(classes) + len(aux) + POLY_WIDTH * sum(c in POLY_CLASSES for c in classes)
+
+
+def poly_columns(
+    classes: tuple[str, ...], aux: tuple[str, ...], name: str
+) -> tuple[slice, slice, slice]:
+    """Where class ``name``'s (note pitches, onset flags, pitches to ignore) are."""
+    base = len(classes) + len(aux)
+    base += POLY_WIDTH * [c for c in classes if c in POLY_CLASSES].index(name)
+    a, b = base + POLY_NOTES, base + 2 * POLY_NOTES
+    return slice(base, a), slice(a, b), slice(b, base + POLY_WIDTH)
+
+
+def poly_labels(
+    t: np.ndarray,
+    notes: list[tuple[float, float, float, float]],
+    ignore: list[tuple[float, float, float]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Frame labels of a class whose notes ring, at frame times ``t`` (s).
+
+    ``notes``: (onset, sounding until, end, hz); ``ignore``: (hz, from, to). Returns the
+    class's own column (T,) and its ``POLY_WIDTH`` extra columns (T, POLY_WIDTH). A note
+    keeps one pitch column while it sounds; the frame nearest its onset carries the flag
+    (and counts as sounding). From "sounding until" to its end a note is ignored. Notes
+    beyond ``POLY_NOTES`` at once are ignored, not dropped."""
+    n = len(t)
+    hz = np.zeros((n, POLY_NOTES), np.float32)
+    on = np.zeros((n, POLY_NOTES), np.float32)
+    ig = np.zeros((n, POLY_IGNORE), np.float32)
+    half = 0.5 * float(np.median(np.diff(t))) if n > 1 else 0.0
+    tails = list(ignore)
+    free = [-np.inf] * POLY_NOTES
+    for onset, sounding, end, f in sorted(notes):
+        slot = next((k for k in range(POLY_NOTES) if free[k] <= onset), None)
+        if slot is None:
+            tails.append((f, onset - 0.05, end))
+            continue
+        free[slot] = sounding
+        hz[(t >= onset) & (t < sounding), slot] = f
+        if n and t[0] - half <= onset <= t[-1] + half:
+            j = int(np.argmin(np.abs(t - onset)))
+            on[j, slot], hz[j, slot] = 1.0, f
+        if end > sounding:
+            tails.append((f, sounding, end))
+    free = [-np.inf] * POLY_IGNORE
+    for f, a, b in sorted(tails, key=lambda x: x[1]):
+        slot = next((k for k in range(POLY_IGNORE) if free[k] <= a), None)
+        if slot is not None:
+            free[slot] = b
+            ig[(t >= a) & (t < b), slot] = f
+    state = np.where(hz.any(1), 1.0, np.where(ig.any(1), -1.0, 0.0)).astype(np.float32)
+    return state, np.concatenate([hz, on, ig], axis=1)
+
 
 MIX_PRESETS: dict[str, dict] = {
     # only this mic + synthetic (no external data needed)
@@ -278,6 +376,21 @@ HUM_MIX_PRESETS: dict[str, dict] = {
         "p_ext_hum": 0.2,
         "p_synth_hum": 0.1,
     },
+}
+
+
+# With "pluck" a class: how its share of the examples is split between (mic single-note
+# clips, synthetic notes), and what else the mix sets. Synthetic notes are where other
+# instruments come from, so they keep the larger part once the model is to generalise.
+PLUCK_MIX: dict[str, tuple[float, float]] = {
+    "mic": (0.6, 0.4),
+    "pretrain": (0.0, 1.0),
+    "finetune": (0.35, 0.65),
+}
+PLUCK_MIX_EXTRA: dict[str, dict] = {
+    "mic": {"p_pluck_shift": 0.5},
+    "pretrain": {},
+    "finetune": {"p_pluck_shift": 0.7},
 }
 
 
@@ -334,9 +447,17 @@ def config_for_mix(
         raise KeyError(f"unknown augment {augment!r}; choose from {list(AUGMENT_PRESETS)}")
     hum = HUM_MIX_PRESETS[mix] if "hum" in classes else {}
     aug = {k: (dict(v) if isinstance(v, dict) else v) for k, v in AUGMENT_PRESETS[augment].items()}
-    return GeneratorConfig(
-        **{**MIX_PRESETS[mix], **hum, **aug, "classes": tuple(classes), **overrides}
-    )
+    base = {**MIX_PRESETS[mix], **hum}
+    if "pluck" in classes:
+        # an equal share of the examples with something in them, taken from the others
+        keys = [f"p_{src}_{c}" for c in classes if c != "pluck" for src in ("mic", "ext", "synth")]
+        total = sum(base.get(k, getattr(GeneratorConfig, k)) for k in keys) if keys else 0.7
+        share, (mic, synth) = total / len(classes), PLUCK_MIX[mix]
+        for k in keys:
+            base[k] = base.get(k, getattr(GeneratorConfig, k)) * (1 - 1 / len(classes))
+        base.update(p_mic_pluck=share * mic, p_synth_pluck=share * synth)
+        base.update(PLUCK_MIX_EXTRA[mix])
+    return GeneratorConfig(**{**base, **aug, "classes": tuple(classes), **overrides})
 
 
 # --------------------------------------------------------------------------- sources
@@ -350,6 +471,21 @@ class PositiveClip:
 
 
 @dataclass
+class PluckClip:
+    """A mic clip of one plucked note (pluck_labels: one certain note and no unsure tone)."""
+
+    path: str
+    onset: float  # s into the clip
+    end: float
+    hz: float
+    rate: float  # dB per second of decay
+    # tones that are neither this note nor nothing (they ring along, or could not be judged):
+    # (hz, from, to) in clip time. The note's overtone and harmonics are not here: those are
+    # part of the note and must not be reported.
+    ignore: list[tuple[float, float, float]] = field(default_factory=list)
+
+
+@dataclass
 class TrainingSources:
     """Everything a generator needs, picklable for DataLoader workers."""
 
@@ -357,6 +493,7 @@ class TrainingSources:
     ext_positives: list[PositiveClip] = field(default_factory=list)
     mic_hums: list[PositiveClip] = field(default_factory=list)  # only when training "hum"
     ext_hums: list[PositiveClip] = field(default_factory=list)
+    mic_plucks: list[PluckClip] = field(default_factory=list)  # only when training "pluck"
     interferers: dict[str, list[str]] = field(default_factory=dict)  # group -> file paths
     # which interferer files are speech (mic ``speech`` clips, external ``speech`` entries):
     # the source of the ``speech`` aux labels
@@ -370,13 +507,20 @@ class TrainingSources:
             "external_whistle_clips": len(self.ext_positives),
             "mic_hum_clips": len(self.mic_hums),
             "external_hum_clips": len(self.ext_hums),
+            **({"mic_pluck_notes": len(self.mic_plucks)} if self.mic_plucks else {}),
             **{f"interferers_{k}": len(v) for k, v in self.interferers.items()},
             "speech_files": len(self.speech_files),
             "background_clips": len(self.backgrounds),
         }
 
     def has_positives(self) -> bool:
-        return bool(self.mic_positives or self.ext_positives or self.mic_hums or self.ext_hums)
+        return bool(
+            self.mic_positives
+            or self.ext_positives
+            or self.mic_hums
+            or self.ext_hums
+            or self.mic_plucks
+        )
 
 
 def frontend_hash(frontend_spec: dict, labeler_params: dict, data_dir: Path | None = None) -> str:
@@ -485,6 +629,34 @@ class LabelCache:
         return {k: self.labels[k] for k, _, _ in items}
 
 
+def _mic_plucks(
+    store: RecordingStore, splits: tuple[str, ...], cache_dir: Path, workers: int
+) -> list[PluckClip]:
+    """The single-note clips among the plucked-note recordings of these splits. Clips with
+    several notes (chords, melodies) are not training material: which of their quieter tones
+    are notes is not certain (pluck_labels). They are for testing."""
+    from whistle_house.data.pluck_labels import PLUCK_LABELS, label_recordings
+
+    ids = [r.id for r in store.list() if r.label in PLUCK_LABELS and r.split in splits]
+    if not ids:
+        return []
+    clips = label_recordings(store, cache_dir, ids, workers=workers).clips
+    out = []
+    for rid in ids:
+        c = clips[rid]
+        if len(c.notes) != 1 or c.unsure:
+            continue
+        note = c.notes[0]
+        ignore = [
+            (t.hz, t.onset, t.end) for t in c.rest if not t.why.startswith(("overtone", "harmonic"))
+        ]
+        out.append(
+            PluckClip(str(store.audio_path(rid)), note.onset, note.end, note.hz, note.rate, ignore)
+        )
+    log.info("plucked notes: %d single-note clips of %d recordings", len(out), len(ids))
+    return out
+
+
 def collect_sources(
     frontend_spec: dict,
     splits: tuple[str, ...],
@@ -547,6 +719,8 @@ def collect_sources(
             src.mic_hums = hum_clips(cache, hum_items)
         if mic_neg:
             src.interferers["mic"] = mic_neg
+        if "pluck" in cfg.classes:
+            src.mic_plucks = _mic_plucks(store, splits, label_cache_dir or Path("."), workers)
 
     if external_root is not None:
         for name in external_datasets or []:
@@ -856,8 +1030,131 @@ class ExampleGenerator:
         with np.errstate(over="ignore"):  # exp() of a bin far under the threshold: mask 0
             return gate.process(block).values
 
-    def _clean(self, n: int, rng: np.random.Generator) -> tuple[str | None, np.ndarray, np.ndarray]:
-        """Pick the example's clean signal: (class or None, audio (n,), per-sample f0 (n,))."""
+    def _pluck_notes(self, n: int, rng: np.random.Generator, mic: bool):
+        """The clean signal of a pluck example: notes and chords of one instrument laid over
+        one another. Returns (audio (n,), notes [(onset, sounding until, end, hz)], tones to
+        ignore [(hz, from, to)]), times in seconds from the example's start.
+
+        ``mic``: the single-note mic clips, all played at one speed (another instrument,
+        still in tune with itself). Else an invented instrument: 5-12 pitches on no scale,
+        its own decay against pitch, tines or strings. A note plucked again while it rings
+        is stopped first, as the finger does."""
+        c, sr = self.cfg, self.sr
+        freqs = self.frontend.axis.freqs
+        lo_hz, hi_hz = float(freqs[0]) * 1.05, float(freqs[-1]) / 1.05
+        st = lambda a, b: 12 * np.log2(a / b)
+
+        if mic:
+            clips = self.sources.mic_plucks
+            shift = 1.0
+            if c.p_pluck_shift > 0 and rng.random() < c.p_pluck_shift:
+                lo = max(c.pluck_shift_semitones[0], st(lo_hz, min(p.hz for p in clips)))
+                hi = min(c.pluck_shift_semitones[1], st(hi_hz, max(p.hz for p in clips)))
+                shift = 2 ** (rng.uniform(lo, hi) / 12) if lo < hi else 1.0
+            pool = [p.hz * shift for p in clips]
+
+            def make(i: int):
+                clip = clips[i]
+                audio = self._clips.get(clip.path)
+                a = max(0, int((clip.onset - 0.05) * sr))
+                b = min(len(audio), int((clip.end + 0.15) * sr))
+                seg = audio[a:b].astype(np.float64)
+                k_in, k_out = min(len(seg), int(0.005 * sr)), min(len(seg), int(0.03 * sr))
+                seg[:k_in] *= np.linspace(0, 1, k_in)
+                seg[len(seg) - k_out :] *= np.linspace(1, 0, k_out)
+                if shift != 1.0:
+                    seg = np.interp(np.arange(0, len(seg) - 1, shift), np.arange(len(seg)), seg)
+                ign = [
+                    (h * shift, (s - clip.onset - 0.05) / shift, (e - clip.onset) / shift)
+                    for h, s, e in clip.ignore
+                ]
+                length = (clip.end - clip.onset) / shift
+                return seg, (clip.onset - a / sr) / shift, clip.rate * shift, length, ign
+
+        else:
+            family = "tine" if rng.random() < 0.6 else "string"
+            steps = np.cumsum(rng.uniform(1.0, 4.0, int(rng.integers(5, 13))))
+            base = np.exp(rng.uniform(np.log(max(150.0, lo_hz)), np.log(700.0)))
+            pitches = base * 2 ** (steps / 12)
+            pool = list(pitches[pitches < min(hi_hz, 2500.0)]) or [base]
+            # how fast this instrument's notes die: a power of the pitch around the kalimba's
+            power = rng.uniform(1.0, 1.6)
+            scale = 0.0056 * 400.0**1.37 / 400.0**power * np.exp(rng.normal(0, 0.5))
+            rate_of = lambda hz: float(
+                np.clip(scale * hz**power * np.exp(rng.normal(0, 0.15)), 4.0, 160.0)
+            )
+
+            def make(i: int):
+                rate = rate_of(pool[i])
+                seg = synth_pluck(sr, rng, pool[i], rate, family).audio.astype(np.float64)
+                tt, ign = np.arange(len(seg)) / sr, []
+                if len(pool) > 1 and rng.random() < c.p_pluck_ring:
+                    for j in rng.choice(len(pool), min(len(pool), int(rng.integers(1, 4))), False):
+                        if j == i:
+                            continue
+                        dies = rate_of(pool[j]) * rng.uniform(1.2, 2.9)
+                        amp = 10 ** (rng.uniform(-40, -12) / 20) * np.clip(tt / 0.003, 0, 1)
+                        seg += amp * 10 ** (-dies * tt / 20) * np.sin(2 * np.pi * pool[j] * tt)
+                        ign.append((pool[j], -0.05, min(len(seg) / sr, 40.0 / dies)))
+                return seg, 0.0, rate, min(len(seg) / sr, 40.0 / rate), ign
+
+        placed: list[dict] = []  # seg, start (sample), onset, sounding, end, hz
+        ignore: list[tuple[float, float, float]] = []
+
+        def place(i: int, t0: float, gain: float) -> None:
+            seg, pre, rate, length, ign = make(i)
+            hz = pool[i]
+            for nt in placed:  # this note is still ringing: it is stopped, then plucked
+                if nt["end"] > t0 and abs(st(nt["hz"], hz)) < 0.3:
+                    k = np.arange(len(nt["seg"])) + nt["start"] - int(t0 * sr)
+                    nt["seg"] = nt["seg"] * np.clip(1 - k / (0.015 * sr), 0, 1)
+                    nt["end"], nt["sounding"] = t0, min(nt["sounding"], t0)
+            seg = seg * gain / max(float(np.abs(seg).max()), 1e-9)
+            sounding = t0 + float(np.clip(c.pluck_sustain_db / max(rate, 1e-3), 0.15, length))
+            placed.append(
+                {
+                    "seg": seg,
+                    "start": int((t0 - pre) * sr),
+                    "onset": t0,
+                    "sounding": sounding,
+                    "end": t0 + length,
+                    "hz": hz,
+                }
+            )
+            ignore.extend((h, t0 + a, t0 + b) for h, a, b in ign)
+
+        t = rng.uniform(0.1, 1.2)
+        while t < n / sr - 0.2:
+            size = 1 + int(rng.choice(len(c.pluck_chord), p=c.pluck_chord))
+            ringing = [nt["hz"] for nt in placed if nt["end"] > t]
+            chosen: list[int] = []
+            for k in range(size):
+                for _ in range(6):
+                    i = int(rng.integers(len(pool)))
+                    if k == 0 and ringing and rng.random() < c.p_pluck_again:
+                        target = ringing[int(rng.integers(len(ringing)))]
+                        i = int(np.argmin([abs(st(h, target)) for h in pool]))
+                    if all(abs(st(pool[i], pool[j])) >= 1.5 for j in chosen):
+                        chosen.append(i)
+                        break
+            gain = 10 ** (rng.uniform(-12, 0) / 20)
+            for k, i in enumerate(chosen):
+                softer = 10 ** (-rng.uniform(0, c.pluck_chord_db) / 20) if k else 1.0
+                place(i, t + (rng.uniform(0, c.pluck_strum_s) if k else 0.0), gain * softer)
+            t += float(np.exp(rng.uniform(np.log(c.pluck_gap_s[0]), np.log(c.pluck_gap_s[1]))))
+
+        clean = np.zeros(n, np.float64)
+        for nt in placed:
+            a = max(nt["start"], 0)
+            seg = nt["seg"][a - nt["start"] : n - nt["start"]]
+            clean[a : a + len(seg)] += seg
+        clean *= 0.25 / max(float(np.abs(clean).max()), 1e-9)
+        notes = [(nt["onset"], nt["sounding"], nt["end"], nt["hz"]) for nt in placed]
+        return clean.astype(np.float32), notes, ignore
+
+    def _clean(self, n: int, rng: np.random.Generator):
+        """Pick the example's clean signal: (class or None, audio (n,), per-sample f0 (n,),
+        and for a class whose notes ring its (notes, tones to ignore), else None)."""
         c, s = self.cfg, self.sources
         dur = c.window_s + c.warmup_s
         table = []  # (class, probability, clips, from mic, synthesiser)
@@ -878,28 +1175,39 @@ class ExampleGenerator:
                 (kind, p_ext if ext else 0.0, ext, False, None),
                 (kind, p_syn + (0.0 if mic else p) + (0.0 if ext else p_ext), None, False, synth),
             ]
+        if "pluck" in c.classes:  # no mic notes: their share goes to the synthetic ones
+            mic = bool(s.mic_plucks)
+            table += [
+                ("pluck", c.p_mic_pluck if mic else 0.0, None, True, "pluck"),
+                ("pluck", c.p_synth_pluck + (0.0 if mic else c.p_mic_pluck), None, False, "pluck"),
+            ]
         u = rng.random()
         for kind, p, clips, is_mic, synth in table:
             if u < p:
+                if synth == "pluck":
+                    audio, notes, ignore = self._pluck_notes(n, rng, is_mic)
+                    return kind, audio, np.zeros(n, np.float32), (notes, ignore)
                 if synth is synth_whistle:
                     sw = synth_whistle(
                         self.sr, dur, rng, overtones=rng.random() < c.p_whistle_overtones
                     )
-                    return kind, sw.audio, sw.f0
+                    return kind, sw.audio, sw.f0, None
                 if synth is not None:
                     sw = synth(self.sr, dur, rng)
-                    return kind, sw.audio, sw.f0
+                    return kind, sw.audio, sw.f0, None
                 clip = clips[int(rng.integers(len(clips)))]
-                return (kind, *self._positive(clip, n, rng, mic=is_mic))
+                return (kind, *self._positive(clip, n, rng, mic=is_mic), None)
             u -= p
-        return None, np.zeros(n, np.float32), np.zeros(n, np.float32)
+        return None, np.zeros(n, np.float32), np.zeros(n, np.float32), None
 
     def example(self, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
-        """(features (T, F), labels (T, K + A)): one f0 column per class in ``cfg.classes``,
-        then one presence column (1 / 0 / -1 = ignore) per name in ``cfg.aux``."""
+        """(features (T, F), labels (T, K + A [+ ...])): one f0 column per class in
+        ``cfg.classes``, then one presence column (1 / 0 / -1 = ignore) per name in
+        ``cfg.aux``. A class whose notes ring (``POLY_CLASSES``) has 1 / 0 / -1 in its own
+        column and its notes in ``POLY_WIDTH`` more columns at the end (``poly_columns``)."""
         c, sr = self.cfg, self.sr
         n = int((c.window_s + c.warmup_s) * sr)
-        kind, clean, f0 = self._clean(n, rng)
+        kind, clean, f0, poly = self._clean(n, rng)
 
         reverb = room_reverb if c.room_reverb else random_reverb
         if c.p_saturate > 0 and clean.any() and rng.random() < c.p_saturate:
@@ -953,8 +1261,13 @@ class ExampleGenerator:
             values = self._gate(block, steady[:, :n_prof], rng)
         keep = block.times >= c.warmup_s
         idx = np.clip(np.round(block.times[keep] * sr).astype(int), 0, n - 1)
-        y = np.zeros((len(idx), len(c.classes) + len(c.aux)), np.float32)
-        if kind is not None:
+        y = np.zeros((len(idx), label_width(c.classes, c.aux)), np.float32)
+        if poly is not None:
+            state, cols = poly_labels(block.times[keep], *poly)
+            y[:, c.classes.index(kind)] = state
+            a, _, b = poly_columns(c.classes, c.aux, kind)
+            y[:, a.start : b.stop] = cols
+        elif kind is not None:
             y[:, c.classes.index(kind)] = f0[idx]
         if speech_y is not None:
             hop = max(1, int(SPEECH_FRAME_S * sr))

@@ -13,6 +13,13 @@ salience stays (B, T, K, F). They read the same pooled features through their ow
 whistle / hum outputs unchanged. The ``learned`` detector uses ``speech`` to hold hums back
 while and shortly after someone talks.
 
+``cfg.onsets`` names classes that also get an onset map: (B, T, F) logits, "a note of this
+class starts in this frame at this pitch", stacked after the K salience maps, so salience is
+then (B, T, K + O, F). The salience maps are one independent yes / no per bin, so a class
+can hold several pitches in a frame (a chord); the onset map is what tells a note plucked
+again from one that rings on. ``add_classes`` puts new classes and onset maps on a
+checkpoint without changing what it had.
+
 Convolutions are *causal in time* (only past frames are used), so the model can run on a stream:
 ``forward_stream`` takes new frames plus a small state (each block's last input frames) and
 gives exactly the offline result, computing every frame once.
@@ -96,6 +103,11 @@ class WhistleNetConfig:
     lookahead: int = 0  # frames of future context (output is delayed by this much when streaming)
     classes: tuple[str, ...] = ("whistle",)  # one presence + salience output per class
     aux: tuple[str, ...] = ()  # presence-only outputs after the classes (e.g. "speech")
+    # Classes that also get an onset output: one more map over the frequency bins, after the
+    # classes' salience maps, saying "a note of this class starts here, at this pitch". For
+    # classes whose notes ring (pluck): the pitch map of a ringing note does not show that it
+    # was plucked again, and several notes sound at once.
+    onsets: tuple[str, ...] = ()
     # Harmonic input: frequency multiples stacked as input channels (see module docstring).
     # () = the plain spectrogram as a single channel. Needs ``bins_per_octave`` of the (log)
     # frequency axis the model is trained on.
@@ -331,7 +343,13 @@ class WhistleNet(nn.Module):
             )
             cin = c
         self.blocks = nn.Sequential(*blocks)
-        self.salience = nn.Conv2d(c, k, 1)
+        if set(cfg.onsets) - set(cfg.classes) or len(set(cfg.onsets)) != len(cfg.onsets):
+            raise ValueError("onsets must be distinct names of classes")
+        # one map over the bins per class, then one per onset output (same 1x1 convolution)
+        self.salience = nn.Conv2d(c, k + len(cfg.onsets), 1)
+        if cfg.onsets:  # a note starts in a few cells in ten thousand: begin from "no"
+            with torch.no_grad():
+                self.salience.bias[k:] = -4.0
         self.presence = nn.Linear(2 * c, k)
         if len(set(cfg.aux)) != len(cfg.aux) or set(cfg.aux) & set(cfg.classes):
             raise ValueError("aux must be distinct names that are not classes")
@@ -351,8 +369,9 @@ class WhistleNet(nn.Module):
         return self.cfg.receptive_field
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """(B, T, F) -> presence (B, T, K + A), salience (B, T, K, F), aligned with the input
-        (A = the presence-only ``aux`` outputs, after the K classes)."""
+        """(B, T, F) -> presence (B, T, K + A), salience (B, T, K + O, F), aligned with the
+        input (A = the presence-only ``aux`` outputs, after the K classes; O = the onset maps
+        of ``cfg.onsets``, after the K classes' salience maps)."""
         la = self.cfg.lookahead
         if not la:
             return self.forward_causal(x)
@@ -447,7 +466,7 @@ def config_from_dict(arch: dict) -> WhistleNetConfig:
     """A config as stored in a checkpoint / resume state / ONNX metadata (lists for tuples;
     fields added since it was written take their defaults)."""
     arch = dict(arch)
-    for key in ("dilations", "dilations_f", "classes", "harmonics", "aux"):
+    for key in ("dilations", "dilations_f", "classes", "harmonics", "aux", "onsets"):
         if key in arch:
             arch[key] = tuple(arch[key])
     return WhistleNetConfig(**arch)
@@ -464,6 +483,38 @@ def add_aux(model: WhistleNet, aux: tuple[str, ...]) -> WhistleNet:
     missing, unexpected = new.load_state_dict(model.state_dict(), strict=False)
     if unexpected or any(not k.startswith(("aux.", "q.aux.")) for k in missing):
         raise RuntimeError(f"add_aux: state mismatch ({missing}, {unexpected})")
+    return new.train(model.training)
+
+
+def add_classes(
+    model: WhistleNet, classes: tuple[str, ...], onsets: tuple[str, ...] = ()
+) -> WhistleNet:
+    """The same network with more classes (and onset outputs ``onsets`` among them) after
+    the ones it has, freshly initialised: every existing weight is kept, so the outputs it
+    had are what they were."""
+    old = model.cfg
+    new_names = tuple(c for c in classes if c not in old.classes)
+    if not new_names and tuple(old.onsets) == tuple(onsets):
+        return model
+    if old.quant:
+        raise ValueError("add classes to the float checkpoint, then quantise")
+    if tuple(classes[: len(old.classes)]) != tuple(old.classes) or set(old.onsets) - set(onsets):
+        raise ValueError(
+            f"the checkpoint detects {old.classes} (onsets {old.onsets}): new classes go after"
+        )
+    new = WhistleNet(replace(old, classes=tuple(classes), onsets=tuple(onsets)))
+    state = new.state_dict()
+    k_old, k_new = len(old.classes), len(classes)
+    for key, value in model.state_dict().items():
+        if key.startswith("salience."):  # class maps keep their place; onset maps by name
+            state[key][:k_old] = value[:k_old]
+            for i, name in enumerate(old.onsets):
+                state[key][k_new + tuple(onsets).index(name)] = value[k_old + i]
+        elif key.startswith("presence."):
+            state[key][:k_old] = value
+        else:
+            state[key] = value
+    new.load_state_dict(state)
     return new.train(model.training)
 
 

@@ -118,6 +118,8 @@ def _train_config(args, **overrides):
             "augment": args.augment,
             "keep": args.keep,
             "classes": _classes(args.classes),
+            "add_classes": _classes(args.add_classes),
+            "onsets": _classes(args.onsets),
             "aux": _classes(args.aux),
             "wandb_project": args.wandb_project,
             "wandb_group": getattr(args, "wandb_group", None),
@@ -517,7 +519,23 @@ def main(argv: list[str] | None = None) -> None:
         )
         p.add_argument(
             "--classes",
-            help="sounds to detect, comma list of whistle,hum (default: the arch's own)",
+            help="sounds to detect, comma list of whistle,hum,pluck (default: the arch's own)",
+        )
+        p.add_argument(
+            "--add-classes",
+            default="",
+            help="sounds to detect besides the arch's own (or, with --init-from, the "
+            "checkpoint's, which gets them added): pluck = plucked or struck notes that ring "
+            "(kalimba, pizzicato), several at once, with an onset output. Needs a "
+            "log-frequency pipeline (stft_log)",
+        )
+        p.add_argument(
+            "--onsets",
+            default="",
+            help="classes that get an onset output (a map over the bins: a note starts here, "
+            "at this pitch), comma list or 'all'. pluck always has one. For a whistle or hum "
+            "the detector does not use it yet, the manager draws it. With --init-from the "
+            "outputs are added to the checkpoint",
         )
         p.add_argument(
             "--val-examples", type=int, default=val, help="size of the fixed validation set"

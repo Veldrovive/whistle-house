@@ -29,6 +29,17 @@ its loss). Its metrics are reported as ``speech_f1`` etc. and are not part of th
 picks the checkpoint. A fine-tune keeps the outputs of its checkpoint and can add the head to
 one that has none (``model.add_aux``).
 
+A class whose notes ring (``data/training.POLY_CLASSES``: ``pluck``) has several pitches per
+frame and an onset output (``WhistleNetConfig.onsets``). Its pitch target is one bump per
+sounding note, its onset target a bump at the pitch of every note in the frame it starts
+(and half of one in the frames either side); a note's dying tail and the tones that ring
+along with a pluck are left out of both losses. Its metrics count notes per frame: a pitch
+peak within 1.5 bins of a labelled note is right, any other is a false one
+(``pluck_precision`` / ``_recall`` / ``_f1``; ``pluck_overtone_rate`` = the share of false
+ones that sit on an overtone or harmonic of a note), and ``pluck_onset_*`` the same for note
+starts within 3 frames and 2 bins. ``init_from`` with a class the checkpoint lacks adds it
+(``model.add_classes``).
+
 When fine-tuning (``init_from``) the starting checkpoint is validated first as epoch 0 and is
 the initial "best", so a fine-tune can never return something worse on ``val`` than it started
 from. ``patience`` stops a run once ``val`` F1 has not improved for that many validations.
@@ -55,9 +66,11 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from scipy.ndimage import maximum_filter
 
 from whistle_house.data.store import RecordingStore
 from whistle_house.data.training import (
+    POLY_CLASSES,
     ExampleGenerator,
     GeneratorConfig,
     TrainingSources,
@@ -65,12 +78,14 @@ from whistle_house.data.training import (
     collect_sources,
     config_for_mix,
     f0_to_bins,
+    poly_columns,
 )
 from whistle_house.ml.model import (
     ARCHS,
     WhistleNet,
     WhistleNetConfig,
     add_aux,
+    add_classes,
     add_quant,
     config_from_dict,
     load_checkpoint,
@@ -112,11 +127,23 @@ class TrainConfig:
     quant: str = ""
     # sounds to detect (data/training.CLASSES); empty = the arch's own (whistle, or whistle+hum)
     classes: list[str] = field(default_factory=list)
+    # ... and classes to detect besides those (the arch's own, or the init checkpoint's):
+    # "pluck" (notes that ring; gets an onset output). On a checkpoint they are added to it.
+    add_classes: list[str] = field(default_factory=list)
+    # Classes that get an onset output ("a note starts here, at this pitch") besides the
+    # ones whose notes ring, which always have one: names, or "all". For a whistle or hum
+    # the detector does not use it yet; the manager shows it. On a checkpoint they are
+    # added to it.
+    onsets: list[str] = field(default_factory=list)
     # presence-only outputs to add (data/training.AUX_CLASSES: speech); empty = none, or the
     # ones the init checkpoint has
     aux: list[str] = field(default_factory=list)
     aux_weight: float = 1.0
     salience_weight: float = 1.0
+    # onset outputs (classes whose notes ring): weight of their loss, and how much more a
+    # missed onset costs than a false one (onsets are a few cells in ten thousand)
+    onset_weight: float = 1.0
+    onset_pos_weight: float = 3.0
     device: str = "auto"  # auto | cpu | cuda | mps
     mix: str = "mic"  # data mix preset: mic | pretrain | finetune (data/training.MIX_PRESETS)
     # channel / room simulation laid over the mix: v1 | channel | room (AUGMENT_PRESETS)
@@ -196,6 +223,211 @@ def _targets(f0: np.ndarray, freqs: np.ndarray, sigma_bins: float = 1.0):
     return pres, (sal * pres[..., None]).astype(np.float32)
 
 
+_ONSET_SHOULDER = 0.5  # onset target in the frames either side of the one a note starts in
+_ONSET_FRESH = 12  # frames (~0.14 s) after a tone to ignore begins: its start is not judged
+# A whistle or hum (one pitch per frame) starts a note where the detector's tracker would
+# start an event: after more frames without it than the tracker bridges, or where the pitch
+# jumps between two frames.
+_ONSET_GAP = 3
+_ONSET_JUMP = 1.5  # semitones
+
+
+def _near(bins: np.ndarray, n_bins: int, width: float) -> np.ndarray:
+    """bins (..., S) fractional (NaN = none) -> (..., F): is a bin within ``width`` of one?"""
+    d = np.abs(np.arange(n_bins, dtype=np.float32) - bins[..., None])
+    return np.nan_to_num(d, nan=np.inf).min(axis=-2) <= width
+
+
+def _bumps(bins: np.ndarray, n_bins: int, sigma_bins: float = 1.0) -> np.ndarray:
+    """bins (B, T, S) fractional (NaN = none) -> (B, T, F): a gaussian bump at each."""
+    centre = np.nan_to_num(bins, nan=-1e3).astype(np.float32)[..., None]
+    grid = np.arange(n_bins, dtype=np.float32)
+    return np.exp(-0.5 * ((grid - centre) / sigma_bins) ** 2).max(axis=-2)
+
+
+def _onset_map(bins: np.ndarray, n_bins: int) -> np.ndarray:
+    """Onset target (B, T, F) from the bins (B, T, S) of the notes starting in each frame:
+    a bump there and ``_ONSET_SHOULDER`` of one in the frames either side."""
+    onset = _bumps(bins, n_bins)
+    side = np.zeros_like(onset)
+    side[:, 1:] = onset[:, :-1]
+    side[:, :-1] = np.maximum(side[:, :-1], onset[:, 1:])
+    return np.maximum(onset, _ONSET_SHOULDER * side).astype(np.float32)
+
+
+def _mono_onsets(f0: np.ndarray, freqs: np.ndarray) -> dict:
+    """Onset target of a class with one pitch per frame, from its f0 labels (B, T): a note
+    starts where the sound comes in after ``_ONSET_GAP`` frames without it, or where the
+    pitch jumps by more than ``_ONSET_JUMP`` semitones from one frame to the next. Where it
+    comes back after a shorter gap, or is already on in the first frame, nobody can say:
+    those cells are left out (``onset_w``)."""
+    n = len(freqs)
+    v = f0 > 0
+    before = np.zeros_like(f0)
+    before[:, 1:] = f0[:, :-1]
+    quiet = np.ones_like(v)
+    quiet[:, 0] = False
+    for d in range(1, _ONSET_GAP + 1):
+        quiet[:, d:] &= ~v[:, :-d]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        jump = v & (before > 0) & (np.abs(12 * np.log2(f0 / before)) > _ONSET_JUMP)
+    on = (v & quiet) | jump
+    doubt = v & ~on & ~(before > 0)
+    ob = f0_to_bins(np.where(on, f0, 0.0), freqs)[..., None]
+    onset = _onset_map(ob, n)
+    unsure = _near(f0_to_bins(np.where(doubt, f0, 0.0), freqs)[..., None], n, 2.5)
+    return {
+        "onset": onset,
+        "onset_w": (~(unsure & (onset < 0.1))).astype(np.float32),
+        "onset_bins": ob,
+    }
+
+
+def _poly_targets(y: np.ndarray, cols, freqs: np.ndarray) -> dict:
+    """Targets of a class whose notes ring, from the label array y (B, T, C) and the class's
+    ``poly_columns``: pitch map ``sal`` (B, T, F) with a bump per sounding note, onset map
+    ``onset`` with a bump where a note starts, and for each the cells that count (``*_w``:
+    not those near a tone to ignore, unless a note is there). Also the fractional bins of the
+    notes (B, T, P), of the starting ones, and of the tones to ignore."""
+    notes, flags, ignore = (y[..., c] for c in cols)
+    n = len(freqs)
+    nb, ib = f0_to_bins(notes, freqs), f0_to_bins(ignore, freqs)
+    sal = _bumps(nb, n)
+    ob = np.where(flags > 0.5, nb, np.nan)
+    onset = _onset_map(ob, n)
+    # the start of a tone to ignore: where its column was free or held another pitch before
+    before = np.zeros_like(ignore)
+    before[:, _ONSET_FRESH:] = ignore[:, :-_ONSET_FRESH]
+    fresh = _near(np.where(ignore != before, ib, np.nan), n, 2.5)
+    return {
+        "sal": sal.astype(np.float32),
+        "sal_w": (~(_near(ib, n, 2.5) & (sal < 0.1))).astype(np.float32),
+        "onset": onset,
+        "onset_w": (~(fresh & (onset < 0.1))).astype(np.float32),
+        "note_bins": nb,
+        "onset_bins": ob,
+        "ignore_bins": ib,
+    }
+
+
+def _class_targets(y: np.ndarray, classes, aux, name: str, freqs: np.ndarray) -> dict:
+    """``_poly_targets`` or ``_mono_onsets`` of class ``name``, whichever kind it is."""
+    if name in POLY_CLASSES:
+        return _poly_targets(y, poly_columns(classes, aux, name), freqs)
+    return _mono_onsets(y[..., classes.index(name)], freqs)
+
+
+def _all_targets(
+    y: np.ndarray,
+    classes: tuple[str, ...],
+    aux: tuple[str, ...],
+    freqs: np.ndarray,
+    onsets: tuple[str, ...] = (),
+) -> dict:
+    """Every class's targets from a label array: presence ``pres`` (B, T, K) and the frames
+    it counts in ``pres_w``, pitch maps ``sal`` (B, T, K, F) and their cells ``sal_w``, and
+    for the classes with an onset output (``onsets``) ``onset`` / ``onset_w`` (B, T, O, F)."""
+    nk = len(classes)
+    pres, sal = _targets(y[..., :nk], freqs)
+    pres_w, sal_w = np.ones_like(pres), np.repeat(pres[..., None], len(freqs), axis=-1)
+    per = {name: _class_targets(y, classes, aux, name, freqs) for name in onsets}
+    for k, name in enumerate(classes):
+        if name not in POLY_CLASSES:
+            continue
+        t = per.get(name) or _class_targets(y, classes, aux, name, freqs)
+        state = y[..., k]
+        pres[..., k], pres_w[..., k] = state > 0.5, state >= 0
+        sal[..., k, :] = t["sal"]
+        sal_w[..., k, :] = t["sal_w"] * pres[..., k, None]
+    out = {"pres": pres, "pres_w": pres_w, "sal": sal, "sal_w": sal_w}
+    if onsets:
+        out["onset"] = np.stack([per[name]["onset"] for name in onsets], axis=2)
+        out["onset_w"] = np.stack([per[name]["onset_w"] for name in onsets], axis=2)
+    return out
+
+
+def _poly_counts(present: np.ndarray, sal: np.ndarray, y: np.ndarray, cols, freqs) -> np.ndarray:
+    """Counts for the metrics of a class whose notes ring, over one batch: present (B, T)
+    predicted, sal (B, T, F) probabilities. Returns [right pitch peaks, false ones, false
+    ones on an overtone or harmonic of a note, notes found, notes, notes in frames called
+    present]."""
+    t = _poly_targets(y, cols, freqs)
+    n = len(freqs)
+    nb, ib = t["note_bins"], t["ignore_bins"]
+    peaks = np.zeros_like(sal, bool)
+    peaks[..., 1:-1] = (sal[..., 1:-1] > sal[..., :-2]) & (sal[..., 1:-1] >= sal[..., 2:])
+    peaks &= (sal >= 0.5) & present[..., None]
+    at_note, at_ignore = _near(nb, n, 1.5), _near(ib, n, 2.5)
+    false = peaks & ~at_note & ~at_ignore
+    # a false peak at 2x, 3x, 4x or 5-7.3x a note of its frame is the note's own partial
+    over = 0
+    for b, f, k in np.argwhere(false):
+        ratio = freqs[k] / y[b, f, cols[0]][y[b, f, cols[0]] > 0]
+        harmonic = (np.abs(ratio[:, None] / np.array([2, 3, 4]) - 1) < 0.04).any()
+        over += bool(harmonic or np.any((ratio > 4.8) & (ratio < 7.5)))
+    wide = peaks.copy()
+    wide[..., 1:] |= peaks[..., :-1]
+    wide[..., :-1] |= peaks[..., 1:]
+    has = ~np.isnan(nb)
+    idx = np.clip(np.round(np.nan_to_num(nb)).astype(int), 0, n - 1)
+    found = np.take_along_axis(wide, idx, axis=-1) & has
+    counts = [(peaks & at_note).sum(), false.sum(), over, found.sum(), has.sum()]
+    return np.array([*counts, (has & present[..., None]).sum()], np.float64)
+
+
+def _poly_metrics(counts: np.ndarray, present: np.ndarray, state: np.ndarray) -> dict:
+    right, false, over, found, notes, notes_present = counts
+    prec, rec = right / max(right + false, 1), found / max(notes, 1)
+    return {
+        "precision": float(prec),
+        "recall": float(rec),
+        "f1": float(2 * prec * rec / max(prec + rec, 1e-9)),
+        "false_positive_rate": float((present & (state == 0)).sum() / max((state == 0).sum(), 1)),
+        "pitch_acc_1st": float(found / max(notes_present, 1)),
+        "overtone_rate": float(over / max(false, 1)),
+    }
+
+
+def _onset_counts(onset: np.ndarray, target: dict) -> np.ndarray:
+    """[right, false, found, all] onsets of one class over a batch: onset (B, T, F)
+    probabilities against its targets. A predicted onset is a cell at 0.5 or more that is
+    the highest of its 3x3 neighbours; it is right within 3 frames and 2 bins of a labelled
+    start (each start takes one), and not counted where the target leaves cells out."""
+    top = (onset >= 0.5) & (onset == maximum_filter(onset, size=(1, 3, 3)))
+    top &= target["onset_w"] > 0
+    ob = target["onset_bins"]
+    out = np.zeros(4)
+    for b in range(len(onset)):
+        pred = [tuple(p) for p in np.argwhere(top[b])]
+        used: set = set()
+        truth = [(f, ob[b, f, k]) for f, k in np.argwhere(~np.isnan(ob[b]))]
+        for f, k in truth:
+            near = [p for p in pred if p not in used and abs(p[0] - f) <= 3 and abs(p[1] - k) <= 2]
+            if near:
+                used.add(min(near, key=lambda p: abs(p[0] - f)))
+        out += [len(used), len(pred) - len(used), len(used), len(truth)]
+    return out
+
+
+def _onset_metrics(counts: np.ndarray) -> dict:
+    right, false, found, total = counts
+    prec, rec = right / max(right + false, 1), found / max(total, 1)
+    return {
+        "onset_precision": float(prec),
+        "onset_recall": float(rec),
+        "onset_f1": float(2 * prec * rec / max(prec + rec, 1e-9)),
+    }
+
+
+def _onset_classes(classes: tuple[str, ...], wanted) -> tuple[str, ...]:
+    """The classes that get an onset output, in the order of ``classes``: those whose notes
+    ring, and the ones asked for (names, or "all")."""
+    unknown = set(wanted) - set(classes) - {"all"}
+    if unknown:
+        raise ValueError(f"onsets: {sorted(unknown)} are not classes of this model ({classes})")
+    return tuple(c for c in classes if c in POLY_CLASSES or c in wanted or "all" in wanted)
+
+
 def _pick_device(name: str) -> torch.device:
     if name != "auto":
         return torch.device(name)
@@ -204,6 +436,10 @@ def _pick_device(name: str) -> torch.device:
     if torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
+
+
+# the metrics every class has (their mean over the classes is reported under the plain names)
+_CLASS_KEYS = ("precision", "recall", "f1", "false_positive_rate", "pitch_acc_1st", "overtone_rate")
 
 
 def _class_metrics(p: np.ndarray, est_hz: np.ndarray, f0: np.ndarray) -> dict:
@@ -230,26 +466,51 @@ def _class_metrics(p: np.ndarray, est_hz: np.ndarray, f0: np.ndarray) -> dict:
 def _evaluate(
     model: WhistleNet, x: np.ndarray, f0: np.ndarray, freqs: np.ndarray, norm, dev
 ) -> dict:
-    """x (B, T, F), f0 (B, T, K + A) -> metrics. With one class: that class's metrics. With
+    """x (B, T, F), f0 (B, T, K + A [+ the notes of classes whose notes ring]) -> metrics. With one class: that class's metrics. With
     several: the mean over classes under the plain names, plus ``<class>_<metric>`` for each.
     The A presence-only outputs (``cfg.aux``; labels 1 / 0 / -1 = ignore) add
     ``<name>_precision`` / ``_recall`` / ``_f1`` / ``_false_positive_rate``, outside the mean."""
     model.eval()
+    classes, aux, onsets = model.cfg.classes, model.cfg.aux, model.cfg.onsets
+    nk = len(classes)
+    poly = {k: name for k, name in enumerate(classes) if name in POLY_CLASSES}
+    counts = {k: np.zeros(6) for k in poly}
+    starts = {name: np.zeros(4) for name in onsets}
     pres_parts, bin_parts = [], []
     with torch.no_grad():
         for i in range(0, len(x), 32):  # chunked: a big val set must not blow up GPU memory
             pres, sal = model(torch.from_numpy((x[i : i + 32] - norm[0]) / norm[1]).to(dev))
             pres_parts.append(torch.sigmoid(pres).cpu().numpy())
-            bin_parts.append(sal.argmax(-1).cpu().numpy())
+            bin_parts.append(sal[:, :, :nk].argmax(-1).cpu().numpy())
+            y = f0[i : i + 32]
+            for k, name in poly.items():
+                counts[k] += _poly_counts(
+                    pres_parts[-1][..., k] >= 0.5,
+                    torch.sigmoid(sal[:, :, k]).cpu().numpy(),
+                    y,
+                    poly_columns(classes, aux, name),
+                    freqs,
+                )
+            for o, name in enumerate(onsets, start=nk):
+                starts[name] += _onset_counts(
+                    torch.sigmoid(sal[:, :, o]).cpu().numpy(),
+                    _class_targets(y, classes, aux, name, freqs),
+                )
     model.train()
     p = np.concatenate(pres_parts) >= 0.5  # (B, T, K)
     est_hz = freqs[np.concatenate(bin_parts)]
-    classes = model.cfg.classes
-    per = [_class_metrics(p[..., k], est_hz[..., k], f0[..., k]) for k in range(len(classes))]
+    per = [
+        _poly_metrics(counts[k], p[..., k], f0[..., k])
+        if k in poly
+        else _class_metrics(p[..., k], est_hz[..., k], f0[..., k])
+        for k in range(nk)
+    ]
+    for name in onsets:  # outside the mean, like the presence-only outputs
+        per[classes.index(name)].update(_onset_metrics(starts[name]))
     if len(classes) == 1:
         out = per[0]
     else:
-        out = {key: float(np.mean([m[key] for m in per])) for key in per[0]}
+        out = {key: float(np.mean([m[key] for m in per])) for key in _CLASS_KEYS}
         for name, m in zip(classes, per, strict=True):
             out.update({f"{name}_{key}": v for key, v in m.items()})
     for a, name in enumerate(model.cfg.aux, start=len(classes)):
@@ -357,7 +618,11 @@ def train(
                     f"{init_path} was trained on a different front-end; fine-tune with the "
                     f"pipeline it came from ({init[2]['frontend']})"
                 )
-            classes = tuple(init[1].cfg.classes)  # a fine-tune keeps the checkpoint's outputs
+            # a fine-tune keeps the checkpoint's outputs, and may add classes after them
+            classes = tuple(init[1].cfg.classes)
+            classes += tuple(c for c in (*cfg.classes, *cfg.add_classes) if c not in classes)
+            onsets = _onset_classes(classes, [*cfg.onsets, *init[1].cfg.onsets])
+            init = (init[0], add_classes(init[1], classes, onsets), init[2])
             if cfg.aux:  # ... and may add presence-only ones to a checkpoint without any
                 init = (init[0], add_aux(init[1], tuple(cfg.aux)), init[2])
             aux = tuple(init[1].cfg.aux)
@@ -372,8 +637,11 @@ def train(
             if cfg.arch not in ARCHS:
                 raise ValueError(f"unknown arch {cfg.arch!r}; choose from {sorted(ARCHS)}")
             classes = tuple(cfg.classes) or tuple(ARCHS[cfg.arch].get("classes", ("whistle",)))
+            classes += tuple(c for c in cfg.add_classes if c not in classes)
             aux = tuple(cfg.aux)
+            onsets = _onset_classes(classes, cfg.onsets)
         status["classes"] = list(classes)
+        status["onsets"] = list(onsets)
         status["aux"] = list(aux)
         net_cfg = init[1].cfg if init is not None else WhistleNetConfig(**_arch_settings(cfg))
         gcfg = config_for_mix(cfg.mix, classes, cfg.augment, aux=aux)
@@ -407,14 +675,18 @@ def train(
         # Probe sets made only of mic whistle/hum clips (+ the usual interferers/augmentation):
         # the clips being trained on, and held-out mic clips when there are any.
         probes: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        if gcfg.p_mic_whistle > 0 or gcfg.p_mic_hum > 0:
+        if gcfg.p_mic_whistle > 0 or gcfg.p_mic_hum > 0 or gcfg.p_mic_pluck > 0:
             n_probe = max(4, cfg.val_examples // 2)
             for key, psrc in (("mic_train", train_src), ("mic_val", val_src)):
                 if key == "mic_val" and val_src is train_src:
                     continue
                 kinds = [
                     k
-                    for k, clips in (("whistle", psrc.mic_positives), ("hum", psrc.mic_hums))
+                    for k, clips in (
+                        ("whistle", psrc.mic_positives),
+                        ("hum", psrc.mic_hums),
+                        ("pluck", psrc.mic_plucks),
+                    )
                     if clips and k in classes
                 ]
                 if not kinds:
@@ -428,6 +700,8 @@ def train(
                     p_synth_whistle=0.0,
                     p_ext_hum=0.0,
                     p_synth_hum=0.0,
+                    p_mic_pluck=share if "pluck" in kinds else 0.0,
+                    p_synth_pluck=0.0,
                 )
                 px, pf0 = ExampleGenerator(frontend, psrc, probe_cfg, paths.root).batch(
                     np.random.default_rng(cfg.seed + 2), n_probe
@@ -456,7 +730,7 @@ def train(
         else:
             xs, _ = gen.batch(np.random.default_rng(cfg.seed), 16)
             norm = (float(xs.mean()), float(xs.std() + 1e-6))
-            arch = {**_arch_settings(cfg), "classes": classes, "aux": aux}
+            arch = {**_arch_settings(cfg), "classes": classes, "aux": aux, "onsets": onsets}
             if arch.get("harmonics"):  # harmonic input: multiples are bin shifts on a log axis
                 arch["bins_per_octave"] = log_bins_per_octave(freqs)
             model = WhistleNet(WhistleNetConfig(n_bins=len(freqs), **arch))
@@ -586,20 +860,47 @@ def train(
                 x, f0 = next(batches)
                 x, f0 = x.numpy(), f0.numpy()
                 nk = len(classes)
-                pres_t, sal_t = _targets(f0[..., :nk], freqs)
                 x_t = torch.from_numpy((x - norm[0]) / norm[1]).float().to(dev)
                 pres, sal = model(x_t)
-                pres_t, sal_t = torch.from_numpy(pres_t).to(dev), torch.from_numpy(sal_t).to(dev)
-                # every class: presence everywhere, pitch only in the frames where it sounds
-                loss_p = F.binary_cross_entropy_with_logits(pres[..., :nk], pres_t)
-                mask = pres_t[..., None].expand_as(sal)
-                loss_s = (
-                    F.binary_cross_entropy_with_logits(sal, sal_t, reduction="none") * mask
-                ).sum() / (mask.sum() + 1)
-                loss = loss_p + cfg.salience_weight * loss_s
+                loss_o = None
+                if not onsets and not any(c in POLY_CLASSES for c in classes):
+                    pres_t, sal_t = _targets(f0[..., :nk], freqs)
+                    pres_t = torch.from_numpy(pres_t).to(dev)
+                    sal_t = torch.from_numpy(sal_t).to(dev)
+                    # every class: presence everywhere, pitch only in the frames where it sounds
+                    loss_p = F.binary_cross_entropy_with_logits(pres[..., :nk], pres_t)
+                    mask = pres_t[..., None].expand_as(sal)
+                    loss_s = (
+                        F.binary_cross_entropy_with_logits(sal, sal_t, reduction="none") * mask
+                    ).sum() / (mask.sum() + 1)
+                    loss = loss_p + cfg.salience_weight * loss_s
+                else:
+                    # the same, with the frames and cells that are neither one nor the other
+                    # left out, and the onset maps (every frame: a start comes out of nothing)
+                    tg = {
+                        k: torch.from_numpy(v).to(dev)
+                        for k, v in _all_targets(f0, classes, aux, freqs, onsets).items()
+                    }
+                    bce = F.binary_cross_entropy_with_logits
+                    loss_p = (
+                        bce(pres[..., :nk], tg["pres"], reduction="none") * tg["pres_w"]
+                    ).sum()
+                    loss_p = loss_p / (tg["pres_w"].sum() + 1)
+                    loss_s = (bce(sal[:, :, :nk], tg["sal"], reduction="none") * tg["sal_w"]).sum()
+                    loss_s = loss_s / (tg["sal_w"].sum() + 1)
+                    loss = loss_p + cfg.salience_weight * loss_s
+                    if onsets:  # per frame (summed over the bins), like presence
+                        loss_o = bce(
+                            sal[:, :, nk:],
+                            tg["onset"],
+                            reduction="none",
+                            pos_weight=torch.tensor(cfg.onset_pos_weight, device=dev),
+                        )
+                        loss_o = (loss_o * tg["onset_w"]).sum() / tg["onset_w"][..., 0].numel()
+                        loss = loss + cfg.onset_weight * loss_o
                 loss_a = None
                 if aux:  # presence-only outputs: every frame whose label is not "ignore" (-1)
-                    aux_t = torch.from_numpy(f0[..., nk:]).to(dev)
+                    aux_t = torch.from_numpy(f0[..., nk : nk + len(aux)]).to(dev)
                     known = (aux_t >= 0).float()
                     loss_a = (
                         F.binary_cross_entropy_with_logits(
@@ -622,6 +923,7 @@ def train(
                             "loss_presence": loss_p.item(),
                             "loss_salience": loss_s.item(),
                             **({"loss_aux": loss_a.item()} if loss_a is not None else {}),
+                            **({"loss_onset": loss_o.item()} if loss_o is not None else {}),
                             "lr": sched.get_last_lr()[0],
                         },
                         "train/",

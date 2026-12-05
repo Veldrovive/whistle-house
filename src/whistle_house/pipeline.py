@@ -158,6 +158,8 @@ class AnalysisResult:
     events: list[WhistleEvent] = field(default_factory=list)
     matches: list[TuneMatch] = field(default_factory=list)
     kind_scores: dict[str, np.ndarray] = field(default_factory=dict)  # per-kind frame scores
+    # per kind, the peaks of the detector's onset output: (time s, Hz, probability)
+    onsets: dict[str, list[tuple[float, float, float]]] = field(default_factory=dict)
 
 
 class Pipeline:
@@ -208,6 +210,7 @@ class Pipeline:
         self.reset()
         raws, filts, scores, events, matches = [], [], [], [], []
         kind_scores: dict[str, list[np.ndarray]] = {}
+        onsets: dict[str, list[tuple[float, float, float]]] = {}
         cs = self.spec.chunk_size
         for i in range(0, len(samples), cs):
             r = self.step(samples[i : i + cs])
@@ -217,6 +220,8 @@ class Pipeline:
             scores.append(s if s is not None else np.zeros(r.filtered.n_frames, np.float32))
             for kind, ks in (r.detection.kind_scores or {}).items():
                 kind_scores.setdefault(kind, []).append(ks)
+            for kind, marks in (r.detection.onsets or {}).items():
+                onsets.setdefault(kind, []).extend(marks)
             events += r.detection.events
             matches += r.matches
         ev, m = self.flush()
@@ -229,6 +234,7 @@ class Pipeline:
             events,
             matches,
             {k: np.concatenate(v) for k, v in kind_scores.items()},
+            onsets,
         )
 
 

@@ -128,12 +128,17 @@ class DetectorOutput:
     active:       events still in progress (for live display only; may change later).
     kind_scores:  optional per-kind (n_frames,) scores (``{"whistle": ..., "hum": ...}``) from
                   detectors that tell kinds apart.
+    onsets:       optional per-kind note starts as the detector's model sees them, for
+                  display: (time s, Hz, probability) for every peak of a kind's onset output
+                  in the frames of this block. Not events: what a detector makes of them is
+                  in ``events``.
     """
 
     events: list[WhistleEvent] = field(default_factory=list)
     frame_scores: np.ndarray | None = None
     active: list[WhistleEvent] = field(default_factory=list)
     kind_scores: dict[str, np.ndarray] | None = None
+    onsets: dict[str, list[tuple[float, float, float]]] | None = None
 
 
 @dataclass

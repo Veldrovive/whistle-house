@@ -82,6 +82,9 @@ class TrainBody(BaseModel):
     augment: str = "v1"  # channel / room simulation: an AUGMENT_PRESETS name
     keep: str = "best"  # which epoch becomes <name>.pt: best (val F1) | last
     aux: list[str] = Field(default_factory=list)  # presence-only outputs to add: speech
+    # classes besides the arch's (or the init checkpoint's) own: pluck
+    add_classes: list[str] = Field(default_factory=list)
+    onsets: list[str] = Field(default_factory=list)  # classes with an onset output, or "all"
     external: list[str] = Field(default_factory=list)  # external dataset names
     init_from: str | None = None  # model name to fine-tune from
     workers: int = 2
@@ -429,6 +432,10 @@ def create_app(
             "filtered": encode_block(res.filtered),
             "scores": res.scores.tolist(),
             "kind_scores": {k: v.tolist() for k, v in res.kind_scores.items()},
+            "onsets": {
+                k: [[round(t, 3), round(hz, 1), round(p, 2)] for t, hz, p in v]
+                for k, v in res.onsets.items()
+            },
             "events": [e.to_json() for e in res.events],
             "matches": [m.to_json() for m in res.matches],
         }
@@ -723,6 +730,10 @@ def create_app(
             cmd += ["--external", ",".join(body.external)]
         if body.aux:
             cmd += ["--aux", ",".join(body.aux)]
+        if body.add_classes:
+            cmd += ["--add-classes", ",".join(body.add_classes)]
+        if body.onsets:
+            cmd += ["--onsets", ",".join(body.onsets)]
         if body.init_from:
             cmd += ["--init-from", body.init_from]
         if body.wandb_project:
@@ -795,6 +806,10 @@ def create_app(
             cmd += ["--external", ",".join(c["external"])]
         if c.get("aux"):
             cmd += ["--aux", ",".join(c["aux"])]
+        if c.get("add_classes"):
+            cmd += ["--add-classes", ",".join(c["add_classes"])]
+        if c.get("onsets"):
+            cmd += ["--onsets", ",".join(c["onsets"])]
         if c.get("init_from"):
             cmd += ["--init-from", c["init_from"]]
         if c.get("wandb_project"):  # continues the same wandb run

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react'
-import type { EventJson, KindScores } from '../api'
+import type { EventJson, KindScores, Onsets } from '../api'
 
 // Inferno-ish colormap built from a few stops.
 const STOPS: [number, [number, number, number]][] = [
@@ -59,6 +59,9 @@ export type SpectrogramProps = {
   scores?: number[]
   /** per-kind score traces (whistle, hum); drawn instead of `scores` when present */
   kindScores?: KindScores
+  /** the model's onset output per kind: a tick at [time, Hz] where it takes a note to
+   *  start, brighter the surer it is */
+  onsets?: Onsets
   segments?: { start: number; end: number; label: string }[]
   playhead?: number | null
   vmin?: number
@@ -166,6 +169,22 @@ export function Spectrogram(p: SpectrogramProps) {
               <line x1={x(n.onset)} x2={x(n.onset)} y1={y(n.hz) - 22} y2={y(n.hz) + 22} vectorEffect="non-scaling-stroke" />
             </g>
           ))}
+        {Object.entries(p.onsets ?? {}).flatMap(([kind, marks]) =>
+          marks
+            .filter(([t, hz]) => t >= t0 && t <= t1 && hz >= p.freqs[0] && hz <= p.freqs[p.freqs.length - 1])
+            .map(([t, hz, prob], i) => (
+              <line
+                key={`o-${kind}-${i}`}
+                x1={x(t)}
+                x2={x(t)}
+                y1={y(hz) - 30}
+                y2={y(hz) + 30}
+                className={`onset kind-${kind}`}
+                opacity={0.3 + 0.7 * prob}
+                vectorEffect="non-scaling-stroke"
+              />
+            )),
+        )}
         {p.active?.map((e, i) => (
           <polyline key={`a${i}`} points={line(e)} className={`ev active ${kindClass(e)}`} vectorEffect="non-scaling-stroke" />
         ))}
