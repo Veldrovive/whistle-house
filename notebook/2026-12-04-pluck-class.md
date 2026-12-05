@@ -185,8 +185,53 @@ instrument: every plucked note they trained on was synthetic.
   whistle or hum events.
 - Whistle and hum validation F1 are where they were, or a little up, with the class added.
 
-Not known yet: what the new models do with the owner's whistles, hums and speech on the
-Fifine next to the deployed `humnet-long-gate-ft` (scoring with `scratch/svh/e10_fixed.py`
-was started on lgn9 on 2026-12-05 10:55, output `scratch/pluck/e10_pluck.txt`); the cost
-on the Pi; a second instrument; a real tune played on the kalimba through `score_align`.
+## 6. Next to the deployed model on whistles, hums and speech (2026-12-05)
 
+`scratch/svh/e10_fixed.py` on lgn9 (the scoring used for the fixed-point models; its
+`summarize` got a `pluck` count, in the scratch copy only), output
+`scratch/pluck/e10_pluck.txt`, results `scratch/svh/results/e10_pluck.pkl`. Every model
+plain and behind the six-profile `adaptive_gate`, with and without the 1 s speech hold.
+Below: behind the gate, as on dirk. `humnet-long-gate-ft` is the deployed model;
+`pluck-add-ft` is the same recipe with the class (same pretrain, same fine-tune).
+
+| behind the gate | `humnet-long-gate-ft` | `pluck-add-ft` | `pluck-ft` | `pluck-add-pretrain` |
+|---|---|---|---|---|
+| owner's speech (6.5 min): hum events / min | 0.77 | 0.92 | 1.22 | 0.77 |
+| ... with the 1 s speech hold | 0.0 | 0.0 | 0.15 | 0.0 |
+| owner's speech: speech output on, % of frames | 88 | 82 | 83 | 85 |
+| MUSAN speech (20 min): hum events / min, with hold | 0.1 | 0.0 | 0.05 | 0.0 |
+| Fifine hums (21 clips): % of voiced frames found | 91.6 | 90.1 | 92.2 | 89.9 |
+| ... the 6 held-out hum clips | 83.2 | 78.5 | 82.4 | 81.7 |
+| hummed tune clips matched | 9 / 9 | 9 / 9 | 9 / 9 | 8 / 9 |
+| Fifine whistles (11 clips): % of frames | 57.4 | 58.9 | 54.1 | 51.6 |
+| whistled tune clips matched | 3 / 3 | 2 / 3 | 2 / 3 | 2 / 3 |
+| kalimba clips (3.6 min): hum events / min | 6.3 | 0.0 | 0.0 | 0.0 |
+| kalimba clips: whistle events / min | 5.0 | 0.0 | 0.3 | 0.0 |
+| kalimba clips: pluck events / min | - | 25.6 | 28.9 | 22.9 |
+| pluck events / min on speech, hums, whistles, silence | - | 0.0 | 0.0 (0.05 on MUSAN speech) | 0.0 |
+| MUSAN music (10 min): pluck events / min | - | 12.1 | 7.3 | 6.9 |
+| MUSAN music: hum events / min | 4.4 | 4.9 | 13.5 | 3.6 |
+| MUSAN noise (7 min): pluck events / min | - | 1.4 | 3.8 | 0.6 |
+
+- **`pluck-add-ft` holds the deployed model's ground on speech, hums and whistles**: no hum
+  event on the owner's speech with the hold (both), hums within 1.5 points (5 on the six
+  held-out clips), whistles the same, one whistled tune clip fewer (2 of 3 against 3 of 3,
+  which earlier runs showed to be within the noise of this set). Its speech output is on a
+  little less often (82% against 88% of the owner's speech frames).
+- **It stops calling the kalimba a hum or a whistle** (11 events a minute for the deployed
+  model, none now) and reports 26 pluck events a minute there instead.
+- **Plucked notes are never reported on speech, hums, whistles or silence.**
+- **Music is where pluck events come from that nobody asked for: 12 a minute on MUSAN
+  music** (7 for the from-scratch line). Music is full of plucked and struck notes
+  (piano, guitar), so many of these are right as notes; for a house with music playing
+  they are still events that can line up into a tune. Hum events on music: 4-5 a minute
+  for the deployed model and this one alike.
+- `pluck-ft` (from scratch) is worse on music (13.5 hum events a minute) and leaves one
+  hum event on the owner's speech with the hold.
+- One tune match on the kalimba clips for `pluck-add-ft` behind the gate (0.28 a minute =
+  one in 3.6 min): the three tunes on dirk are written in relative pitch and `pluck` is an
+  onset kind, so a kalimba melody can now fire them. Which clip and tune: not looked at.
+
+So `pluck-add-ft` is the candidate to try on dirk. Not done: ONNX export of it, the cost on
+the Pi, a real tune played on the kalimba, a second instrument, a threshold or a
+music-specific measure for the pluck events on music.

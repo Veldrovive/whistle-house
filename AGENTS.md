@@ -495,10 +495,16 @@ with different flags than it had (look at the pane for the last command line).
   Validation F1 after the pretrain: pluck 0.85-0.91, its onsets 0.84-0.89, whistle and
   hum 0.90 (0.88 before the class), whistle / hum onsets only 0.6 / 0.4. Caveats: the
   synthesiser was written after measuring this kalimba, so "never heard" is not an
-  independent instrument; chord clips have 3-5 events at tones the labeller left unsure;
-  not compared with the deployed model on whistles, hums and speech when this was
-  written (`scratch/pluck/e10_pluck.txt` on lgn9), nothing on the Pi, `inspect-model`
-  and `--quant int8` not tried. The targets of the class are built in torch on the
+  independent instrument; chord clips have 3-5 events at tones the labeller left unsure.
+  Next to the deployed `humnet-long-gate-ft` (same recipe without the class; behind the
+  six-profile gate, `scratch/pluck/e10_pluck.txt` on lgn9, notebook section 6),
+  `pluck-add-ft` is level on the owner's speech (no hum event with the 1 s hold, both),
+  on hums (90.1% against 91.6% of voiced frames; 78.5 against 83.2 on the six held-out
+  clips) and on whistles, reports no hum or whistle on the kalimba clips (deployed: 11
+  events a minute) and no pluck event on speech, hums, whistles or silence. **It reports
+  12 pluck events a minute on MUSAN music** (piano and guitar are plucked and struck
+  notes): the open problem of the class. `pluck-add-ft` is the candidate for dirk; not
+  exported to ONNX, not on the Pi, `inspect-model` and `--quant int8` not tried. The targets of the class are built in torch on the
   training device (`_all_targets(..., dev)`): in numpy they cost a second a batch.
 * **Noise robustness is synthetic.** `data/training.py` mixes clean whistles with interferers at
   random SNR (−3…25 dB), plus random gain, EQ and reverb. Interferers come from negative
