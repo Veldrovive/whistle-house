@@ -82,7 +82,7 @@ training, smoke runs included, belongs on lgn9. What it showed before that:
   397.6 Hz at 1.19 s), and 23 onset peaks at 1.17-1.21 s near 403 Hz, all under 0.25.
   One clip of an instrument it never heard, thresholds chosen after looking: an anecdote.
 
-## 4. The runs on lgn9 (started 2026-12-04 23:08, not finished when this was written)
+## 4. The runs on lgn9 (2026-12-04 23:08 to 2026-12-05 04:41)
 
 Machine: lgn9, GPU 0, tmux window `pluck-chain` of session `whistle-house`; chain script
 `scratch/pluck/chain.sh` there (not in the repo), log `scratch/pluck/chain.log`, one log
@@ -118,14 +118,75 @@ H100, `b461304`). Restarting, I killed the processes by a pattern that also matc
 checkpoints; I stopped it, removed those scores and started the chain again from
 scratch. `scratch/pluck/chain-aborted-1.log` is that first attempt.
 
-First epoch of the restart: `pluck-pretrain` whistle F1 0.62, hum 0.26, pluck 0.00, loss
-2.16; `pluck-add-pretrain` starts (epoch 0, the checkpoint with the new outputs untrained)
-at whistle 0.88, hum 0.88, pluck 0.02 and is unchanged after one epoch. Nothing can be
-said yet.
+## 5. Results (2026-12-05)
 
-The numbers that matter when it is done: on the pretrains (an unheard instrument), notes
-found on the single-note clips and the chords, and events that are no note; after the
-fine-tunes the same on the chords, melodies and held-out single notes. And what the
-whistle and hum outputs do on kalimba clips now that the class is there (the deployed
-model reports 32 of 92 notes as whistles or hums), and whether whistle and hum scores
-held up next to `humnet-long-room-pretrain` / `humnet-long-gate-ft`.
+All four runs finished (`scratch/pluck/chain.log`). An epoch took about 200 s for either
+pretrain with both on one GPU; the chain 5.5 h, of which 2.7 h was the scoring on CPU.
+
+**Validation at the end of the pretrains** (512 examples; synthetic plucked notes, external
+whistles / hums / speech):
+
+| F1 | `pluck-pretrain` (60 epochs) | `pluck-add-pretrain` (30 epochs) | before the class was added |
+|---|---|---|---|
+| plucked notes (precision / recall) | 0.91 (0.95 / 0.87) | 0.85 (0.90 / 0.80) | |
+| pluck onsets | 0.89 | 0.84 | |
+| whistle | 0.90 | 0.90 | 0.88 |
+| hum | 0.91 | 0.90 | 0.88 |
+| speech output | 0.90 | 0.88 | (none) |
+| whistle onsets | 0.61 | 0.59 | |
+| hum onsets | 0.40 | 0.38 | |
+
+16-22% of the false pitch peaks sit on an overtone or harmonic of a note
+(`pluck_overtone_rate`). The onset outputs of whistle and hum are much weaker than the
+pluck one; their labels are whatever the pitch auto-labels do at note boundaries, and
+nothing uses them yet.
+
+**On the owner's kalimba recordings** (`eval_recordings.py`, detector defaults, no filter;
+an event is a labelled note within 50 cents and 60 ms). 42 clips with one certain note, 12
+chords with 23 labelled notes, 4 longer clips with 27. The pretrains have never heard this
+instrument: every plucked note they trained on was synthetic.
+
+| | `pluck-pretrain` | `pluck-add-pretrain` | `pluck-ft` | `pluck-add-ft` |
+|---|---|---|---|---|
+| heard the kalimba | no | no | 30 single-note clips | 30 single-note clips |
+| single notes found, of 42 | 38 | 42 | 42 | 42 |
+| ... clips with that note and nothing else | 35 | 40 | 32 | 37 |
+| chord notes found, of 23 | 21 | 21 | 21 | 20 |
+| ... chord clips exactly right, of 12 | 6 | 7 | 6 | 7 |
+| notes found in the longer clips, of 27 | 22 | 25 | 23 | 24 |
+| other events: at an unsure / ringing tone | 11 | 5 | 11 | 6 |
+| ... at an overtone or harmonic | 0 | 1 | 0 | 1 |
+| ... a note's pitch a second time | 5 | 1 | 7 | 2 |
+| ... anywhere else | 4 | 0 | 6 | 1 |
+| event start - labelled onset, median (5-95%) | -3 ms (-15..+17) | -3 ms (-12..+15) | -9 ms (-22..+3) | -9 ms (-23..+3) |
+| whistle / hum events on the 58 clips | 1 | 0 | 0 | 0 |
+
+- **An instrument it never heard works.** `pluck-add-pretrain` finds all 42 single notes, 21
+  of 23 chord notes and 25 of 27 notes in the longer clips, with 7 other events on 58
+  clips, none of them away from a tone the labeller also saw.
+- **Not an independent test.** `synth_pluck` was written after measuring this kalimba: its
+  overtone range (5.3-6.9x) and its decay law are centred on what this instrument does
+  (with scatter, and with strings and other pitches mixed in). The model has not heard
+  the instrument, but its teacher was shaped by it. A second instrument is the real test.
+- **The fine-tune on the owner's clips does not help the class**: the same notes found, a
+  few more other events, onsets 6 ms earlier. (It is still what adapts whistle, hum and
+  speech to the mic.)
+- **Adding the class to a trained model beats training it from scratch** here, with half
+  the epochs: fewer missed single notes and far fewer other events. One seed each.
+- **Chords:** both notes are found in 9-10 of the 11 chords with two certain notes; what
+  keeps chord clips from being "exactly right" is an event at a tone the labeller called
+  unsure or ringing along (3-5 in 12 clips). One of those is the C4 of the F5 + C4 chord,
+  which is most likely a real note. Whether the others are notes nobody knows; the model
+  was never trained on them either way (they are left out of the loss).
+- **A pitch reported twice** in the longer clips (1-7 events): the model's onset output
+  fired again on a ringing note, or the labeller missed a second pluck. Not looked at.
+- **Kalimba notes no longer come out as whistles or hums:** 0-1 events of those kinds on
+  the 58 clips. The deployed model, without the class, reported 32 of the 92 notes as
+  whistle or hum events.
+- Whistle and hum validation F1 are where they were, or a little up, with the class added.
+
+Not known yet: what the new models do with the owner's whistles, hums and speech on the
+Fifine next to the deployed `humnet-long-gate-ft` (scoring with `scratch/svh/e10_fixed.py`
+was started on lgn9 on 2026-12-05 10:55, output `scratch/pluck/e10_pluck.txt`); the cost
+on the Pi; a second instrument; a real tune played on the kalimba through `score_align`.
+

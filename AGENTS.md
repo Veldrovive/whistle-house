@@ -36,7 +36,8 @@ audio ─▶ Transform ─▶ [Filter, Filter, …] ─▶ WhistleDetector ─�
   chord. `score_align` matches such kinds by their starts only (`onset_kinds`, see "Tunes").
   The `learned` detector reports `pluck` events from a checkpoint trained with the class
   (`--add-classes pluck`, see "The `pluck` class"): several pitches per frame, each note
-  started by the model's onset output. As of 2026-12-04 no such model has been trained.
+  started by the model's onset output. The first such models are on lgn9 (`pluck-*`,
+  2026-12-05); none is deployed.
 * **Streaming only.** Stages receive data incrementally and keep their own state. Offline analysis
   (`Pipeline.analyze`) and training-data generation feed whole signals through the *same*
   streaming code. Invariant: streaming in any chunk size == offline. Tests enforce this, so don't
@@ -480,16 +481,25 @@ with different flags than it had (look at the pane for the last command line).
   `DetectorOutput.onsets` (-> `AnalysisResult.onsets`, `onsets` in `/api/analyze` and in
   the websocket "frames" message), and the Data and Live spectrograms draw them as short
   vertical ticks in a pale shade of the kind's colour, brighter the surer.
-  **Status: first models training.** Four runs were started on lgn9 on 2026-12-04 23:08
-  (tmux window `pluck-chain`, `scratch/pluck/chain.sh` there; notebook section 4):
-  `pluck-pretrain` (`harmonic_long` from scratch, all pluck examples synthetic) ->
-  `pluck-ft`, and `pluck-add-pretrain` (the class added to `humnet-long-room-pretrain`) ->
-  `pluck-add-ft`, each scored on the kalimba recordings with
-  `notebook/scripts/2026-12-04-pluck-class/eval_recordings.py` into
-  `scratch/pluck/score-<name>.txt`. No result yet: read those files before saying
-  anything about how well it works. Not tried on a model with the class:
-  `inspect-model`, `--quant int8`, the Pi. The targets of the class are built in torch on
-  the training device (`_all_targets(..., dev)`): in numpy they cost a second a batch.
+  **First models (lgn9, 2026-12-05; notebook sections 4-5; one seed each).**
+  `pluck-pretrain` (`harmonic_long` from scratch) and `pluck-add-pretrain` (the class
+  added to `humnet-long-room-pretrain`, 30 epochs) heard only synthetic plucked notes;
+  `pluck-ft` / `pluck-add-ft` are their mic fine-tunes. On the owner's kalimba recordings
+  (`notebook/scripts/2026-12-04-pluck-class/eval_recordings.py`; 42 certain single notes,
+  23 chord notes, 27 notes in longer clips): `pluck-add-pretrain`, which never heard the
+  instrument, finds 42 / 21 / 25 with 7 other events on 58 clips, none away from a tone
+  the labeller also saw; from scratch 38 / 21 / 22 with 20 other events. The fine-tunes
+  find the same notes with a few more other events: the mic clips add nothing for this
+  class. Onsets are 3 ms early in the median (5-95%: -12 to +15 ms). Kalimba notes no
+  longer come out as whistles or hums (0-1 events; the deployed model: 32 of 92 notes).
+  Validation F1 after the pretrain: pluck 0.85-0.91, its onsets 0.84-0.89, whistle and
+  hum 0.90 (0.88 before the class), whistle / hum onsets only 0.6 / 0.4. Caveats: the
+  synthesiser was written after measuring this kalimba, so "never heard" is not an
+  independent instrument; chord clips have 3-5 events at tones the labeller left unsure;
+  not compared with the deployed model on whistles, hums and speech when this was
+  written (`scratch/pluck/e10_pluck.txt` on lgn9), nothing on the Pi, `inspect-model`
+  and `--quant int8` not tried. The targets of the class are built in torch on the
+  training device (`_all_targets(..., dev)`): in numpy they cost a second a batch.
 * **Noise robustness is synthetic.** `data/training.py` mixes clean whistles with interferers at
   random SNR (−3…25 dB), plus random gain, EQ and reverb. Interferers come from negative
   recordings on this mic, files in `data/noise/**`, and `synth_pseudo_speech` (harmonic stacks
