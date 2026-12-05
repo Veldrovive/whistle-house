@@ -194,7 +194,12 @@ first frames of a real new pluck are still rising and look "no louder". Taken ou
 the gap is in the module docstring. The speech clip here is not affected, but more speech
 over notes would be the place it shows.
 
-Not done: timing on the Pi, a violin, anything that trains on the labels.
+On dirk (deployed the same evening, commit 9ddfe9c): the first request labelled the 58
+clips in 36 s in two worker processes with the service live; the engine stayed `running`
+with nothing in its log, and the labels are the Mac's (same notes, same decay fit from 83
+notes). A request after that takes 12 ms.
+
+Not done: a violin, anything that trains on the labels.
 
 ## 8. Is a chord the sum of two single notes? (`chord_superposition.py`)
 

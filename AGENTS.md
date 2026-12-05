@@ -35,7 +35,8 @@ audio ─▶ Transform ─▶ [Filter, Filter, …] ─▶ WhistleDetector ─�
   There an event is a note: one pitch, overlapping the next, several starting together for a
   chord. `score_align` matches such kinds by their starts only (`onset_kinds`, see "Tunes").
   No detector reports `pluck` events yet: the learned detector takes one pitch per kind per
-  frame, so chords need a model and labels with several pitches per frame.
+  frame, so chords need labels and a decoder with several pitches per frame (the network's
+  pitch output can already hold them, see the roadmap).
 * **Streaming only.** Stages receive data incrementally and keep their own state. Offline analysis
   (`Pipeline.analyze`) and training-data generation feed whole signals through the *same*
   streaming code. Invariant: streaming in any chunk size == offline. Tests enforce this, so don't
@@ -408,8 +409,9 @@ with different flags than it had (look at the pane for the last command line).
   Labels are cached per clip before the cue in `data/cache/labels/pluck-<config>.json`.
   The Data page draws them over a clip (solid green = note, dashed orange = unsure, with
   the rejected tones listed): `GET /api/recordings/<id>/pluck-notes`. The first request
-  labels every clip of that label (0.6 s per clip on a Mac, in two worker processes so the
-  live engine's thread is left alone; not timed on the Pi). Nothing trains on these labels
+  labels every clip of that label (0.6 s per clip on a Mac; in two worker processes, so
+  the live engine's thread is left alone: on dirk 36 s for the 58 kalimba clips with the
+  service live and the engine running throughout, 12 ms per request once cached). Nothing trains on these labels
   yet. Known gap: a loud sound over a ringing note cuts it in two (module docstring).
 * **Hums (first 6 clips, MacBook mic, one low voice):** f0 82-190 Hz. The fundamental is the
   strongest harmonic in most frames, h2 is 1-9 dB below, h3 -10…-16 dB, h4+ ≤ -25 dB; 75-90%
@@ -912,7 +914,22 @@ stack (~14 dB harmonics over gaps on the frames that fire, vs ~30 dB on hums).
   detector not started** (2026-12-03). Tunes can ask for exact pitch and hold chords, and
   `score_align` matches ringing kinds on onsets (see "Tunes"), tested in simulation only.
   Still needed: a `pluck` class in `data/training.CLASSES` whose labels and candidate
-  picking allow several pitches per frame (both are one pitch per kind today), a
+  picking allow several pitches per frame (both are one pitch per kind today). **The
+  network needs no new architecture for chords** (read from the code 2026-12-04, not
+  tried): its pitch output is one sigmoid per frequency bin, trained with binary
+  cross-entropy per bin, so several bins can be on at once. One pitch per frame is assumed
+  around it: the label format (`f0` of shape (B, T, K)), `_targets` in `ml/train.py` (one
+  bump per frame), the decoder (`argmax` in `learned._track`; the `ContourTracker` already
+  takes several candidates per frame) and the pitch metrics. Open: an onset output per
+  bin, to see a note plucked again while it rings (a contour does not end there), and two
+  notes a semitone apart low down (E4 and F4 are 20 Hz apart; the labeller needed a
+  186 ms window for them, the front end has 93 ms). **The detector must work on a kalimba
+  it has never heard, and report chords on any instrument**: that has to come from the
+  training data (synthesis with random pitch, decay and overtone ratio, the ~8 external
+  kalimbas, the owner's clips pitch-shifted), tested on instruments held out of training.
+  All real clips so far are one kalimba, so this is not shown yet. The labeller's decay
+  cue is per instrument, but no model sees it: training labels are the certain single
+  notes and mixes of them. Also needed: a
   `synth_pluck`, external positives, bowed notes and music as negatives, the owner's violin
   clips for the fine-tune (a `pluck` recording label), and a check of what the tracker does
   with a decaying note (dropouts would read as new onsets). Data survey of 2026-12-03
