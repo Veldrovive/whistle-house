@@ -37,7 +37,8 @@ audio ─▶ Transform ─▶ [Filter, Filter, …] ─▶ WhistleDetector ─�
   The `learned` detector reports `pluck` events from a checkpoint trained with the class
   (`--add-classes pluck`, see "The `pluck` class"): several pitches per frame, each note
   started by the model's onset output. The first such models are on lgn9 (`pluck-*`,
-  2026-12-05); none is deployed.
+  2026-12-05). `pluck-add-ft` is on dirk since 2026-12-06 as the pipeline of that name,
+  for trying out: it is not the active pipeline.
 * **Streaming only.** Stages receive data incrementally and keep their own state. Offline analysis
   (`Pipeline.analyze`) and training-data generation feed whole signals through the *same*
   streaming code. Invariant: streaming in any chunk size == offline. Tests enforce this, so don't
@@ -503,8 +504,12 @@ with different flags than it had (look at the pane for the last command line).
   clips) and on whistles, reports no hum or whistle on the kalimba clips (deployed: 11
   events a minute) and no pluck event on speech, hums, whistles or silence. **It reports
   12 pluck events a minute on MUSAN music** (piano and guitar are plucked and struck
-  notes): the open problem of the class. `pluck-add-ft` is the candidate for dirk; not
-  exported to ONNX, not on the Pi, `inspect-model` and `--quant int8` not tried. The targets of the class are built in torch on the
+  notes): the open problem of the class. **On dirk since 2026-12-06** (notebook section
+  7): exported to ONNX (402 kB), saved as pipeline `pluck-add-ft` = `humnet-long-gate-ft`
+  with the checkpoint swapped and all three kinds on, **not active**. There it costs
+  16.6 ms per chunk against 16.0 for the active pipeline, and behind dirk's seven-profile
+  gate it finds 42 of 42 single notes, 20 of 23 chord notes and 24 of 27 notes of the
+  longer kalimba clips. Not run live; `inspect-model` and `--quant int8` not tried. The targets of the class are built in torch on the
   training device (`_all_targets(..., dev)`): in numpy they cost a second a batch.
 * **Noise robustness is synthetic.** `data/training.py` mixes clean whistles with interferers at
   random SNR (−3…25 dB), plus random gain, EQ and reverb. Interferers come from negative

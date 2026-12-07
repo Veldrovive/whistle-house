@@ -235,3 +235,37 @@ Below: behind the gate, as on dirk. `humnet-long-gate-ft` is the deployed model;
 So `pluck-add-ft` is the candidate to try on dirk. Not done: ONNX export of it, the cost on
 the Pi, a real tune played on the kalimba, a second instrument, a threshold or a
 music-specific measure for the pluck events on music.
+
+## 7. On dirk as a second pipeline (2026-12-06)
+
+The owner asked to try `pluck-add-ft` on dirk next to the active pipeline.
+
+- `export-onnx pluck-add-ft` on lgn9: 402 kB, matches PyTorch (the export's own check);
+  the onset maps are three more channels of the salience output. `.onnx`, `.pt` and the
+  status `.json` copied to dirk's `data/models/`.
+- dirk's checkout moved from `3b37c58` to `219e743` (the pluck class, onset display),
+  manager rebuilt, service restarted at 21:28; it came back `running` on
+  `humnet-long-gate-ft` with the mic open.
+- Pipeline `pluck-add-ft` saved through the API: a copy of `humnet-long-gate-ft` (seven
+  profile `adaptive_gate`, 1 s speech hold, the same `score_align` settings) with the
+  checkpoint swapped and `kinds` empty (all three). **Not active**: the active pipeline is
+  still `humnet-long-gate-ft`.
+
+Checked on dirk, offline next to the running service (one thread per library, 4096-sample
+chunks, the owner's five tunes loaded):
+
+| | `humnet-long-gate-ft` | `pluck-add-ft` |
+|---|---|---|
+| ms per chunk on 10 recordings: median / 95% / worst | 16.0 / 20.1 / 31.1 | 16.6 / 20.8 / 36.4 |
+
+The class and the three onset maps cost 0.6 ms a chunk (93 ms of audio).
+
+The saved pipeline over the 58 kalimba clips, behind dirk's gate (the scores of section 5
+were without a filter): 42 of 42 single notes (39 clips with nothing else), 20 of 23 chord
+notes (8 of 12 chord clips exact), 24 of 27 notes in the longer clips; 8 other pluck
+events; no whistle or hum event; no tune matched. Event starts 9 ms before the labelled
+onset in the median (5-95%: -17 to +9 ms). So the gate does not cost the class anything.
+
+Not done: the pipeline has not run live (it is not active), so nothing is known about a
+real kalimba in the room, about music playing, or about a tune written for the kalimba.
+
