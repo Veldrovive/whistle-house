@@ -127,6 +127,31 @@ def test_parts_of_a_pluck_are_not_notes():
     assert why[446].startswith("rings along")
 
 
+@pytest.mark.parametrize(
+    ("db", "overtone_db", "is_note"),
+    [(-77.0, 4.0, True), (-77.0, None, False), (-82.0, 4.0, False), (-70.0, None, True)],
+)
+def test_a_soft_pluck_is_a_note_when_its_overtone_confirms_it(db, overtone_db, is_note):
+    """Under `note_snr` (35 dB) a tone of its own is a note only from `owned_snr` (30 dB)
+    up, and only with the tine overtone it set off: -77 dB = 33 dB over the room, -82 dB =
+    28 dB, -70 dB = 40 dB (a note without an overtone)."""
+    lab = label_clip(_clip(2.5, _pluck(_n(2.5), 300.0, 0.6, db=db, overtone_db=overtone_db)), SR)
+    assert [round(t.hz) for t in lab.notes] == ([300] if is_note else [])
+    if not is_note:
+        assert [t.why for t in lab.rest if round(t.hz) == 300] == ["too weak for a note"]
+
+
+def test_a_soft_tone_with_a_louder_note_is_not_owned():
+    """The overtone only vouches for a pluck of its own: a soft tone that starts with a
+    louder note stays what loudness makes it."""
+    n = _n(2.5)
+    lab = label_clip(
+        _clip(2.5, _pluck(n, 531.0, 0.6, db=-40.0), _pluck(n, 300.0, 0.6, db=-77.0, seed=4)), SR
+    )
+    assert [round(t.hz) for t in lab.notes] == [531]
+    assert 300 not in [round(t.hz) for t in lab.unsure]
+
+
 def _chord_with_quieter_tone(rate_x: float) -> np.ndarray:
     n = _n(3.0)
     return _clip(

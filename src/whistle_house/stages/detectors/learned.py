@@ -139,6 +139,16 @@ class LearnedDetector(WhistleDetector):
             description="Kinds whose notes ring: a note only starts where the model's onset "
             "output fires (ignored for a checkpoint without one). Off: any new pitch is a note",
         )
+        onset_wait: int = Field(
+            4,
+            ge=0,
+            description="Kinds whose notes ring (pluck): how many frames (one frame = 11.6 ms) "
+            "an onset waits for its pitch to be confirmed before it is forgotten. A pitch only "
+            "counts once the kind's presence output is over on_threshold, and on a soft pluck "
+            "that comes 100-250 ms after the onset, so with the default 4 (46 ms) such notes "
+            "are missed. 25 (290 ms) was measured for the pluck pipeline (soft low kalimba "
+            "notes). The note still starts at its onset",
+        )
         speech_hold_s: float = Field(
             0.0,
             ge=0,
@@ -221,6 +231,7 @@ class LearnedDetector(WhistleDetector):
                 max_gap_frames=config.max_gap_frames,
                 min_duration_s=config.min_duration_s,
                 needs_onset=config.needs_onset and k in self._onset,
+                onset_wait=config.onset_wait,
                 kind=k,
             )
             if k in RINGING_KINDS

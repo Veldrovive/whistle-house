@@ -18,7 +18,12 @@ away. So, per clip (`label_clip`):
    note plucked again).
 3. A candidate tone is steady in frequency once the thump is over, decaying, well above the
    room, and not already sounding when the clip starts.
-4. Loudest first, each tone either starts with a louder note or is a pluck of its own.
+4. Loudest first, each tone either starts with a louder note or is a pluck of its own. A
+   pluck of its own is a note from `note_snr` (35 dB) over the room, or from `owned_snr`
+   (30 dB) when the tine overtone it set off (step 5) confirms that it was plucked and
+   nothing louder started with it: soft plucks of the lowest tine measured 30-32 dB (5 of
+   18 such clips, notebook `2026-12-07-low-c.md`). Kalimba-specific: a plucked string sets
+   off no such overtone, so there the 35 dB holds.
 5. A tone that starts with a louder note is the tine **overtone** (5-7.3x a tone that
    outlasts it), a **harmonic** (2x, 3x, 4x and well under), a **second note** (within
    `sure_db` of the loudest), one that only **rings along** (more than `unsure_db` under),
@@ -40,13 +45,25 @@ Known gap: a loud sound over a ringing note (a click, a shout) that hides it for
 such pieces when the second is no louder than the first left off was tried and changed the
 labels of 7 of the 58 kalimba clips (two chords lost), so it is not done.
 
-Labels per clip are cached in `data/cache/labels/pluck-<config>.json` before the decay cue,
-which depends on the other clips and is cheap. Needs only numpy / scipy, so it runs on the
-Pi.
+**Hand corrections** (`apply_edits`, `edit_recording`): the tone starting within
+`EDIT_ONSET_S` of an onset and `EDIT_CENTS` of a pitch is a note or is not, by hand. They
+are stored in the recording's json (`Recording.pluck_edits`), never in the label cache, and
+applied by `label_recordings` on top of the labeller's output, before the decay fit (a note
+confirmed by hand counts in it; the cue never changes a tone set by hand). A `note` where
+the labeller has no tone carries the tone `measure_tone` measured from the audio when it was
+made. Tones set by hand have `by_hand`.
+
+Labels per clip are cached in `data/cache/labels/pluck-<config>.json` before corrections and
+the decay cue, which depends on the other clips and is cheap. Long recordings (a take of
+minutes, `data/takes.py`) are labelled the same way: the spectrum is computed in blocks of
+frames and the pluck timing only around each pluck, so time and memory grow linearly with
+the length (`ensure_take_labels` labels one outside the lock that short clips are labelled
+under). Needs only numpy / scipy, so it runs on the Pi.
 """
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import itertools
 import json
@@ -62,7 +79,7 @@ from scipy.ndimage import median_filter, percentile_filter
 from scipy.signal import stft
 
 from whistle_house.audio.io import resample, to_mono_float
-from whistle_house.data.store import Recording, RecordingStore
+from whistle_house.data.store import PluckEdit, PluckTone, Recording, RecordingStore
 from whistle_house.threads import limit_worker_threads
 
 log = logging.getLogger(__name__)
@@ -88,6 +105,10 @@ class PluckLabelConfig:
     end_db: float = 8.0  # a tone ends when it is back within this of the room
     # a note
     note_snr: float = 35.0
+    # a soft pluck of its own down to this, when the tine overtone it set off (5-7.3x, see
+    # step 5) confirms that it was plucked: 5 of 18 soft plucks of the lowest tine measured
+    # 30-32 dB. Kalimba-specific: a plucked string sets off no such overtone.
+    owned_snr: float = 30.0
     note_s: float = 0.25
     note_max_rate: float = 160.0  # dB/s: anything dying faster is a click or a muted pluck
     # tones of one pluck
@@ -118,6 +139,7 @@ class Tone:
     rate: float = 0.0  # dB per second of decay
     rel: float = 0.0  # dB relative to the loudest note of its pluck (0 = it is that note)
     why: str = ""  # why it is not a note
+    by_hand: bool = False  # set by a correction (`apply_edits`), not by the labeller
 
     def to_json(self) -> dict:
         d = asdict(self)
@@ -170,13 +192,43 @@ class _Cand(Tone):
         )
 
 
-def _spectrum(x: np.ndarray):
-    f, t, z = stft(x, SR, window="hann", nperseg=NFFT, noverlap=NFFT - HOP, boundary="zeros")
+def _n_frames(n: int, nperseg: int, hop: int) -> int:
+    """Frames scipy's `stft(boundary="zeros", padded=True)` gives for n samples."""
+    m = n + 2 * (nperseg // 2)
+    m += (-(m - nperseg) % hop) % nperseg
+    return (m - nperseg) // hop + 1
+
+
+def _stft_frames(x: np.ndarray, nperseg: int, hop: int, k0: int, k1: int):
+    """Frames k0..k1-1 of `stft(x, SR, "hann", nperseg, nperseg - hop, boundary="zeros")`,
+    the same numbers, without computing (or holding) the others."""
+    pad = nperseg // 2
+    a, b = k0 * hop - pad, (k1 - 1) * hop + nperseg - pad  # in samples of x
+    seg = x[max(a, 0) : min(b, len(x))]
+    seg = np.pad(seg, (max(0, -a), max(0, b - len(x))))
+    f, _, z = stft(
+        seg, SR, window="hann", nperseg=nperseg, noverlap=nperseg - hop, boundary=None, padded=False
+    )
+    return f, z
+
+
+def _spectrum(x: np.ndarray, block: int = 512):
+    """dB spectrogram up to the analysis range, the room and the local floor. Computed in
+    blocks (of frames, then of bins): a 5-minute take would otherwise hold its whole
+    4097-bin STFT (5.4 GB peak; 0.5 GB like this)."""
+    n = _n_frames(len(x), NFFT, HOP)
+    t = np.arange(NFFT / 2, NFFT / 2 + n * HOP, HOP)[:n] / SR - (NFFT / 2) / SR  # as scipy
+    f = np.fft.rfftfreq(NFFT, 1 / SR)
     keep = f <= ANALYSIS_FMAX + 500
-    f, z = f[keep], z[keep]
-    db = 20 * np.log10(np.abs(z) + 1e-12)
-    floor = median_filter(np.percentile(db, 10, axis=1), size=81, mode="nearest")
-    local = np.maximum(percentile_filter(db, 25, size=(81, 1), mode="nearest"), floor[:, None])
+    f = f[keep]
+    db = np.empty((len(f), n), np.float32)
+    for k0 in range(0, n, block):
+        _, z = _stft_frames(x, NFFT, HOP, k0, min(n, k0 + block))
+        db[:, k0 : k0 + z.shape[1]] = 20 * np.log10(np.abs(z[keep]) + 1e-12)
+    p10 = np.concatenate([np.percentile(db[i : i + 64], 10, axis=1) for i in range(0, len(f), 64)])
+    floor = median_filter(p10, size=81, mode="nearest")
+    local = percentile_filter(db, 25, size=(81, 1), mode="nearest")
+    np.maximum(local, floor[:, None], out=local)
     return f, t, db, floor, local
 
 
@@ -236,10 +288,14 @@ def _find_tracks(
 def _merge_fragments(tracks: list[_Track], gap_s: float = 0.1, cents: float = 50.0) -> list[_Track]:
     """A thump (the note's own or a neighbour's) can break a track; join the pieces."""
     out: list[_Track] = []
+    recent: list[_Track] = []  # those of `out` that can still be joined (in `out`'s order)
     for tr in sorted(tracks, key=lambda tr: tr.frames[0]):
         hz = np.median(tr.hz[8:] if len(tr.hz) > 16 else tr.hz)
+        # tracks come in order of their start, so one that ended more than the gap before
+        # this one started can never be joined again: leave it out (a long take has many)
+        recent = [o for o in recent if tr.frames[0] - o.frames[-1] <= _frames(gap_s)]
         best = None
-        for o in out:
+        for o in recent:
             if not 0 < tr.frames[0] - o.frames[-1] <= _frames(gap_s):
                 continue
             near = abs(1200 * np.log2(hz / np.median(o.hz[-8:]))) < cents
@@ -247,6 +303,7 @@ def _merge_fragments(tracks: list[_Track], gap_s: float = 0.1, cents: float = 50
                 best = o
         if best is None:
             out.append(tr.cut(0, len(tr.frames)))
+            recent.append(out[-1])
         else:
             best.frames += tr.frames
             best.hz += tr.hz
@@ -331,15 +388,6 @@ def _time_plucks(
     a whole: where the energy near those frequencies rises fastest in a 23 ms window. Partials
     above 1 kHz decide when there are any: lower down two tines share a band of the short
     window and beat, which looks like a rise."""
-    f2, t2, z2 = stft(x, SR, window="hann", nperseg=1024, noverlap=1024 - 128, boundary="zeros")
-    p2 = np.abs(z2) ** 2
-    tt = t2[2:-2]
-
-    def rise_of(hz: float) -> np.ndarray:
-        b = int(np.floor(hz / f2[1]))
-        e = 10 * np.log10(p2[b : b + 2].sum(0) + 1e-14)
-        return e[4:] - e[:-4]
-
     plucks: list[list[_Cand]] = []
     for n in notes:
         if plucks and n.onset - plucks[-1][0].onset <= cfg.group_s:
@@ -357,15 +405,43 @@ def _time_plucks(
         high = [n for n in sharp if n.hz >= 1000]
         use = high or sharp
         t0 = float(np.median([n.onset for n in use]))
-        score = np.median([rise_of(n.hz) for n in use], axis=0)
-        w = (tt >= t0 - 0.045) & (tt <= t0 + 0.045)
         need = 6.0 if high or len(use) > 2 else 12.0
-        t1 = float(tt[w][np.argmax(score[w])]) if w.any() and score[w].max() >= need else None
+        t1 = _sharpest_rise(x, [n.hz for n in use], t0, need)
         for n in parts:
             if t1 is not None:
                 n.onset = t1
             elif n not in g:
                 n.onset = g[0].onset
+
+
+_RISE_N, _RISE_HOP = 1024, 128
+
+
+def _sharpest_rise(x: np.ndarray, hzs: list[float], t0: float, need: float) -> float | None:
+    """Where the energy near these frequencies rises fastest (median over them, dB over a
+    23 ms window of a 1024-point STFT, 128 hop) within 45 ms of t0, if it rises by `need`
+    dB there. Only the frames around t0 are computed, so it costs the same in a long take."""
+    n = _n_frames(len(x), _RISE_N, _RISE_HOP)
+    # rise at frame j = e[j + 2] - e[j - 2], for the frames 2 .. n-3 whose time is near t0
+    j0 = max(2, int(np.floor((t0 - 0.045) * SR / _RISE_HOP)) - 1)
+    j1 = min(n - 3, int(np.ceil((t0 + 0.045) * SR / _RISE_HOP)) + 1)
+    if j1 < j0:
+        return None
+    f2, z2 = _stft_frames(x, _RISE_N, _RISE_HOP, j0 - 2, j1 + 3)
+    p2 = np.abs(z2) ** 2
+
+    def rise_of(hz: float) -> np.ndarray:
+        b = int(np.floor(hz / f2[1]))
+        e = 10 * np.log10(p2[b : b + 2].sum(0) + 1e-14)
+        return e[4:] - e[:-4]
+
+    half = _RISE_N / 2
+    tt = (half + np.arange(j0, j1 + 1) * _RISE_HOP) / SR - half / SR  # times as scipy gives them
+    score = np.median([rise_of(h) for h in hzs], axis=0)
+    w = (tt >= t0 - 0.045) & (tt <= t0 + 0.045)
+    if not w.any() or score[w].max() < need:
+        return None
+    return float(tt[w][np.argmax(score[w])])
 
 
 def label_clip(audio: np.ndarray, sr: int, cfg: PluckLabelConfig | None = None) -> ClipLabels:
@@ -388,8 +464,11 @@ def label_clip(audio: np.ndarray, sr: int, cfg: PluckLabelConfig | None = None) 
 
     # the tine overtone: 5-7.3x a tone that starts with it and outlasts it (it can be the
     # louder of the two at first; an unsteady, muted tone can still own one)
+    starts = [m.onset for m in cands]  # sorted
     for n in ok:
-        for m in cands:
+        lo = bisect.bisect_left(starts, n.onset - 2 * cfg.group_s)
+        hi = bisect.bisect_right(starts, n.onset + 2 * cfg.group_s)
+        for m in cands[lo:hi]:  # (only these can start with it)
             r = n.hz / m.hz
             starts_with = m is not n and abs(m.onset - n.onset) <= cfg.group_s
             if starts_with and 5.0 <= r <= 7.3 and n.end - n.onset < m.end - m.onset:
@@ -404,7 +483,9 @@ def label_clip(audio: np.ndarray, sr: int, cfg: PluckLabelConfig | None = None) 
         mates = [m for m in notes if together(n, m)]
         short = "" if cfg.fmin <= n.hz <= cfg.fmax else "out of the pitch range"
         if not short and n.snr < cfg.note_snr:
-            short = "too weak for a note"
+            owned = any(k.why.startswith("overtone") for k in kids.get(id(n), []))
+            if not (owned and n.snr >= cfg.owned_snr and not mates):
+                short = "too weak for a note"
         if not short and n.end - n.onset < cfg.note_s:
             short = "too short for a note"
         if not short and n.rate > cfg.note_max_rate:
@@ -461,6 +542,9 @@ def apply_decay(
     cfg = cfg or PluckLabelConfig()
     out = ClipLabels(list(labels.notes), [], list(labels.rest))
     for n in labels.unsure:
+        if n.by_hand:  # (corrections never leave a tone unsure; never overrule one anyway)
+            out.unsure.append(n)
+            continue
         x_usual = n.rate / (decay[0] * n.hz ** decay[1])
         if x_usual <= cfg.second_max:
             out.notes.append(n)
@@ -474,7 +558,184 @@ def apply_decay(
     return out
 
 
+# --------------------------------------------------------------------------- corrections
+
+EDIT_ONSET_S = 0.1  # a correction is about the tone starting within this of its onset ...
+EDIT_CENTS = 50.0  # ... and within this of its pitch (neighbouring tines are 100+ apart)
+HAND_REST_WHY = "not a note (set by hand)"
+TAKE_REST_WHY = "rings along (as settled in its take)"
+HAND_MIN_DB = 20.0  # a tone added by hand: at least this over the room and its surroundings
+# (on synthetic tones at 17 dB the pitch was 12 cents and the onset 0.13 s off: noise)
+HAND_MAX_WOBBLE_CENTS = 20.0  # ... and no less steady than this
+
+
+def _edit_distance(t: Tone, onset: float, hz: float) -> float | None:
+    """How far a tone is from a correction's (onset, hz), 0-2, or None if out of reach."""
+    dt, dc = abs(t.onset - onset), abs(1200 * np.log2(t.hz / hz))
+    if dt > EDIT_ONSET_S or dc > EDIT_CENTS:
+        return None
+    return dt / EDIT_ONSET_S + dc / EDIT_CENTS
+
+
+def same_tone(edit: PluckEdit, onset: float, hz: float) -> bool:
+    """Is (onset, hz) the tone this correction is about (its place, or the tone it added)?"""
+    probe = Tone(onset, onset, hz, 0.0, 0.0)
+    places = [(edit.onset, edit.hz)] + ([(edit.tone.onset, edit.tone.hz)] if edit.tone else [])
+    return any(_edit_distance(probe, o, h) is not None for o, h in places)
+
+
+def apply_edits(labels: ClipLabels, edits: list[PluckEdit]) -> tuple[ClipLabels, list[str]]:
+    """Hand corrections on top of the labeller's output. A tone a correction is about (onset
+    within `EDIT_ONSET_S`, pitch within `EDIT_CENTS`; the nearest) goes to `notes` or to
+    `rest` and is flagged `by_hand`. A `note` correction where the labeller has no tone puts
+    in the tone that was measured when it was made. Corrections with `by` = "take" (kept
+    from the take a clip was cut from) do the same without flagging `by_hand`. Returns the
+    labels and per correction
+    what it did: `moved`, `agrees` (the labeller says the same), `inserted`, `no tone`."""
+    groups = {k: list(getattr(labels, k)) for k in ("notes", "unsure", "rest")}
+    effects = []
+    for e in edits:
+        best, where = None, None
+        places = [(e.onset, e.hz)] + ([(e.tone.onset, e.tone.hz)] if e.tone else [])
+        for k, tones in groups.items():
+            for i, t in enumerate(tones):
+                ds = [d for o, h in places if (d := _edit_distance(t, o, h)) is not None]
+                if ds and (best is None or min(ds) < best[0]):
+                    best, where = (min(ds), i), k
+        hand = e.by == "hand"
+        if best is None:
+            if e.verdict == "note" and e.tone is not None:
+                groups["notes"].append(Tone(**e.tone.model_dump(), by_hand=hand))
+                effects.append("inserted")
+            else:
+                effects.append("no tone")
+            continue
+        t = groups[where].pop(best[1])
+        target = "notes" if e.verdict == "note" else "rest"
+        effects.append("agrees" if where == target else "moved")
+        if target == "notes":
+            t = replace(t, why="", by_hand=hand or t.by_hand)
+        else:
+            why = t.why if where == "rest" else HAND_REST_WHY if hand else TAKE_REST_WHY
+            t = replace(t, why=why, by_hand=hand or t.by_hand)
+        groups[target].append(t)
+    for tones in groups.values():
+        tones.sort(key=lambda t: t.onset)
+    return ClipLabels(groups["notes"], groups["unsure"], groups["rest"]), effects
+
+
+def measure_tone(
+    audio: np.ndarray, sr: int, onset: float, hz: float, cfg: PluckLabelConfig | None = None
+) -> Tone:
+    """The tone that starts near `onset` (s) at about `hz`, measured from the audio the way
+    the labeller measures one: for a correction that adds a note where the labeller found no
+    tone. The pitch is the strongest peak within 50 cents of `hz` from 0.15 s before to
+    0.3 s after `onset`; the onset is where it first comes within 6 dB of that peak, retimed
+    by its sharpest rise in a short window; it ends where it stays back within `end_db` of
+    the room. Raises ValueError when nothing tonal starts there: less than `HAND_MIN_DB`
+    over the room (its level 0.06-0.14 s in, as the labeller measures it) or over the
+    spectrum around it, a pitch that wanders more than
+    `HAND_MAX_WOBBLE_CENTS`, shorter than `min_s`, or within 6 dB as loud 0.1-0.3 s before
+    (a tone already sounding: it must be marked where it starts). Looser than the labeller (22 /
+    24 dB, 6 cents), which is the point of adding a tone by hand. Starts, ends and decay
+    are read off the energy of the three bins around the peak, smoothed over 40 ms."""
+    cfg = cfg or PluckLabelConfig()
+    x = np.asarray(audio, np.float32)
+    if sr != SR:
+        x = resample(x, sr, SR)
+    a = max(0, int((onset - 5.0) * SR))  # room and floors from up to 25 s around it
+    x = x[a : int((onset + 20.0) * SR)]
+    t_off = a / SR
+    if len(x) < NFFT:
+        raise ValueError("the recording is too short to measure a tone")
+    f, t, db, floor, local = _spectrum(x)
+    t0 = onset - t_off
+    near = np.where(np.abs(1200 * np.log2(np.maximum(f, 1.0) / hz)) <= 50)[0]
+    frames = np.where((t >= t0 - 0.15) & (t <= t0 + 0.3))[0]
+    if not len(near) or not len(frames):
+        raise ValueError(f"nothing to measure near {hz:.0f} Hz at {onset:.2f} s")
+    sub = db[np.ix_(near, frames)]
+    bi, fi = np.unravel_index(int(np.argmax(sub)), sub.shape)
+    b, pk = int(near[bi]), int(frames[fi])
+    prom = float(db[b, pk] - local[b, pk])
+    room = float(floor[b])
+    if prom < HAND_MIN_DB or db[b, pk] - room < HAND_MIN_DB:
+        raise ValueError(
+            f"no tone near {hz:.0f} Hz at {onset:.2f} s: the strongest peak there is "
+            f"{db[b, pk] - room:.0f} dB over the room and {prom:.0f} dB over the spectrum around it"
+        )
+    lo, hi = max(b - 1, 1), min(b + 2, len(f) - 1)
+    # the energy of these three bins, smoothed over 7 frames (40 ms): a weak tone's level
+    # frame by frame is mostly the noise's, so starts, ends and decay are read off this
+    e = 10 * np.log10(np.sum(10 ** (db[lo:hi].astype(np.float64) / 10), axis=0))
+    sm = median_filter(e, size=7, mode="nearest")
+    room_e = float(np.percentile(e, 10))
+    top = float(sm[max(0, pk - 8) : pk + 9].max())
+    start = max(0, pk - _frames(0.15))
+    rise = start + int(np.where(sm[start : pk + 1] >= top - 6.0)[0][0])
+    before = sm[max(0, rise - _frames(0.3)) : max(0, rise - _frames(0.1))]
+    if len(before) and before.max() > top - 6.0:
+        raise ValueError(
+            f"a tone near {hz:.0f} Hz is already sounding before {onset:.2f} s: "
+            "mark it where it starts"
+        )
+    below = sm[pk:] < room_e + cfg.end_db
+    run = np.convolve(below, np.ones(5), "valid") >= 5  # back near the room for 5 frames
+    stop = pk + (int(np.argmax(run)) if run.any() else len(below))  # first frame back
+    stop = max(stop, rise + 2)
+
+    def peak(i: int) -> tuple[float, float]:  # level and pitch of the peak near bin b
+        k = min(max(lo + int(np.argmax(db[lo:hi, i])), 1), len(f) - 2)
+        p, q, r = db[k - 1, i], db[k, i], db[k + 1, i]
+        den = p - 2 * q + r
+        off = float(np.clip(0.5 * (p - r) / den, -0.5, 0.5)) if den < 0 else 0.0
+        return float(q - 0.25 * (p - r) * off), float(f[k] + off * (f[1] - f[0]))
+
+    strong = [i for i in range(rise + _frames(0.08), stop) if sm[i] >= top - 10.0]
+    if len(strong) < 4:
+        strong = list(range(rise, stop))
+    hzs = np.array([peak(i)[1] for i in strong])
+    hz_m = float(np.median(hzs))
+    room = float(np.interp(hz_m, f, floor))
+    after = [peak(i)[0] for i in range(rise + _frames(0.06), min(stop, rise + _frames(0.14)))]
+    level = float(np.median(after)) if after else peak(rise)[0]
+    t_on, end = float(t[rise]), float(t[min(stop - 1, len(t) - 1)])
+    if level - room < HAND_MIN_DB:
+        raise ValueError(
+            f"no tone near {hz:.0f} Hz at {onset:.2f} s: {level - room:.0f} dB over the room "
+            f"just after its start (at least {HAND_MIN_DB:.0f})"
+        )
+    if end - t_on < cfg.min_s:
+        raise ValueError(
+            f"no tone near {hz:.0f} Hz at {onset:.2f} s: it lasts {end - t_on:.2f} s "
+            f"(at least {cfg.min_s:.2f} s)"
+        )
+    wobble = float(1.4826 * np.median(np.abs(1200 * np.log2(hzs / hz_m))))
+    if wobble > HAND_MAX_WOBBLE_CENTS:
+        raise ValueError(
+            f"no tone near {hz:.0f} Hz at {onset:.2f} s: its pitch wanders by {wobble:.0f} cents"
+        )
+    rate = float(-np.polyfit(t[pk:stop], sm[pk:stop], 1)[0]) if stop - pk > 6 else 0.0
+    t1 = _sharpest_rise(x, [hz_m], t_on, 12.0)
+    return Tone(
+        (t1 if t1 is not None else t_on) + t_off,
+        end + t_off,
+        hz_m,
+        level,
+        level - room,
+        rate,
+        by_hand=True,
+    )
+
+
 # --------------------------------------------------------------------------- recordings
+
+
+TAKE_TAG = "take"  # a recording of many plucks in a row, to be cut into clips (data/takes.py)
+
+
+def is_take(rec: Recording) -> bool:
+    return TAKE_TAG in rec.tags
 
 
 def _label_job(args: tuple[str, str, PluckLabelConfig]) -> tuple[str, dict]:
@@ -483,8 +744,15 @@ def _label_job(args: tuple[str, str, PluckLabelConfig]) -> tuple[str, dict]:
     return rec_id, label_clip(to_mono_float(audio), sr, cfg).to_json()
 
 
+def _pool(workers: int) -> ProcessPoolExecutor:
+    from whistle_house.data.training import _mp_context
+
+    return ProcessPoolExecutor(workers, mp_context=_mp_context(), initializer=limit_worker_threads)
+
+
 class PluckLabelCache:
-    """Labels per recording id as `label_clip` gives them, one json per config."""
+    """Labels per recording id as `label_clip` gives them, one json per config. Hand
+    corrections are not in here: they live in each recording's json (`pluck_edits`)."""
 
     def __init__(self, directory: Path, cfg: PluckLabelConfig | None = None):
         self.cfg = cfg or PluckLabelConfig()
@@ -493,6 +761,16 @@ class PluckLabelCache:
         if self.path.exists():
             self.labels = json.loads(self.path.read_text())
 
+    def save(self, new: dict[str, dict]) -> None:
+        """Add labels to the file, keeping what others wrote to it meanwhile (call under
+        `_lock`)."""
+        on_disk = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.labels = on_disk | self.labels | new
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp.json")
+        tmp.write_text(json.dumps(self.labels))
+        tmp.replace(self.path)
+
     def ensure(self, items: list[tuple[str, str]], workers: int = 0) -> dict[str, ClipLabels]:
         """Labels for (recording id, audio path) items, computing those not yet cached;
         in `workers` processes when > 0 (the server: keeps its own threads free)."""
@@ -500,28 +778,73 @@ class PluckLabelCache:
         if todo:
             log.info("labelling the notes of %d clips -> %s", len(todo), self.path.name)
             if workers > 0:
-                from whistle_house.data.training import _mp_context
-
-                with ProcessPoolExecutor(
-                    min(workers, len(todo)),
-                    mp_context=_mp_context(),
-                    initializer=limit_worker_threads,
-                ) as pool:
-                    self.labels.update(pool.map(_label_job, todo))
+                with _pool(min(workers, len(todo))) as pool:
+                    new = dict(pool.map(_label_job, todo))
             else:
-                self.labels.update(map(_label_job, todo))
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp.json")
-            tmp.write_text(json.dumps(self.labels))
-            tmp.replace(self.path)
+                new = dict(map(_label_job, todo))
+            self.save(new)
         return {i: ClipLabels.from_json(self.labels[i]) for i, _ in items}
+
+
+_take_lock = threading.Lock()  # one take at a time; short clips are not held up by it
+
+
+def ensure_take_labels(
+    store: RecordingStore,
+    cache_dir: Path,
+    rec_id: str,
+    cfg: PluckLabelConfig | None = None,
+    workers: int = 0,
+) -> None:
+    """Label a long recording (a take) and cache it, outside the lock that short clips
+    are labelled under, so a take of minutes does not hold up every other clip."""
+    cfg = cfg or PluckLabelConfig()
+    with _take_lock:
+        if rec_id in PluckLabelCache(cache_dir, cfg).labels:
+            return
+        job = (rec_id, str(store.audio_path(rec_id)), cfg)
+        log.info("labelling the take %s", rec_id)
+        if workers > 0:
+            with _pool(1) as pool:
+                new = dict(pool.map(_label_job, [job]))
+        else:
+            new = dict([_label_job(job)])
+        with _lock:
+            PluckLabelCache(cache_dir, cfg).save(new)
 
 
 @dataclass
 class RecordingLabels:
-    clips: dict[str, ClipLabels]  # per recording id, the decay cue applied where there is one
+    clips: dict[str, ClipLabels]  # per recording id: corrections applied, then the decay cue
     decay: dict[str, tuple[float, float] | None]  # per recording label: the usual decay
     decay_notes: dict[str, int]  # ... and how many notes it was looked for in
+    edits: dict[str, list[str]] = field(default_factory=dict)  # per id: what each correction did
+
+
+def _needed(
+    store: RecordingStore, rec_ids: list[str] | None
+) -> tuple[list[Recording], dict[str, list[Recording]], dict[str, Recording]]:
+    """(the recordings asked for, the recordings of their labels that the decay is fitted
+    on (takes are not: their plucks are also in the clips cut from them), all to label)."""
+    recs = store.list()
+    wanted = [r for r in recs if (r.id in rec_ids if rec_ids else r.label in PLUCK_LABELS)]
+    groups: dict[str, list[Recording]] = {}
+    for r in recs:
+        if r.label in PLUCK_LABELS and not is_take(r) and any(w.label == r.label for w in wanted):
+            groups.setdefault(r.label, []).append(r)
+    need = {r.id: r for g in groups.values() for r in g} | {r.id: r for r in wanted}
+    return wanted, groups, need
+
+
+def missing_labels(
+    store: RecordingStore,
+    cache_dir: Path,
+    rec_ids: list[str],
+    cfg: PluckLabelConfig | None = None,
+) -> list[str]:
+    """The recordings `label_recordings(rec_ids)` would still have to label."""
+    have = PluckLabelCache(cache_dir, cfg).labels
+    return [i for i in _needed(store, rec_ids)[2] if i not in have]
 
 
 def label_recordings(
@@ -531,29 +854,75 @@ def label_recordings(
     cfg: PluckLabelConfig | None = None,
     workers: int = 0,
 ) -> RecordingLabels:
-    """Note labels of the given recordings (default: all with a label in `PLUCK_LABELS`).
+    """Note labels of the given recordings (default: all with a label in `PLUCK_LABELS`),
+    with their hand corrections (`pluck_edits`, `apply_edits`).
 
     The recordings of one label are taken to be one instrument: the usual decay is fitted
-    over the certain notes of all of them, so asking for one clip labels (once, cached) every
-    clip with its label. A recording with any other label is labelled on its own, by
-    loudness only."""
+    over the certain notes (after corrections) of all of them but the takes, so asking for
+    one clip labels (once, cached) every clip with its label. A recording with any other
+    label is labelled on its own, by loudness only."""
     cfg = cfg or PluckLabelConfig()
-    recs = store.list()
-    wanted = [r for r in recs if (r.id in rec_ids if rec_ids else r.label in PLUCK_LABELS)]
-    groups: dict[str, list[Recording]] = {}
-    for r in recs:
-        if r.label in PLUCK_LABELS and any(w.label == r.label for w in wanted):
-            groups.setdefault(r.label, []).append(r)
-    need = {r.id: r for g in groups.values() for r in g} | {r.id: r for r in wanted}
+    wanted, groups, need = _needed(store, rec_ids)
+    for r in need.values():
+        if is_take(r):
+            ensure_take_labels(store, cache_dir, r.id, cfg, workers)
     with _lock:
         raw = PluckLabelCache(cache_dir, cfg).ensure(
             [(i, str(store.audio_path(i))) for i in need], workers=workers
         )
     out = RecordingLabels({}, {}, {})
+    edited = {}
+    for i, r in need.items():
+        edited[i], out.edits[i] = apply_edits(raw[i], r.pluck_edits)
     for label, group in groups.items():
-        notes = [n for r in group for n in raw[r.id].notes]
+        notes = [n for r in group for n in edited[r.id].notes]
         out.decay[label] = fit_decay(notes, cfg)
         out.decay_notes[label] = len(notes)
     for r in wanted:
-        out.clips[r.id] = apply_decay(raw[r.id], out.decay.get(r.label), cfg)
+        out.clips[r.id] = apply_decay(edited[r.id], out.decay.get(r.label), cfg)
+    out.edits = {r.id: out.edits[r.id] for r in wanted}
     return out
+
+
+def edit_recording(
+    store: RecordingStore,
+    cache_dir: Path,
+    rec_id: str,
+    verdict: str,
+    onset: float,
+    hz: float,
+    cfg: PluckLabelConfig | None = None,
+    workers: int = 0,
+) -> Recording:
+    """Add or replace the correction for the tone at (onset, hz): `note`, `rest`, or `auto`
+    (drop it: back to what the labeller says). A `note` where the labeller has no tone
+    stores the tone measured from the audio; ValueError when there is none."""
+    cfg = cfg or PluckLabelConfig()
+    rec = store.get(rec_id)
+    edits = [e for e in rec.pluck_edits if not same_tone(e, onset, hz)]
+    if verdict == "auto":
+        return store.set_pluck_edits(rec_id, edits)
+    if verdict not in ("note", "rest"):
+        raise ValueError(f"unknown verdict {verdict!r} (note, rest or auto)")
+    edit = PluckEdit(verdict=verdict, onset=onset, hz=hz)
+    if verdict == "note":
+        if is_take(rec):
+            ensure_take_labels(store, cache_dir, rec_id, cfg, workers)
+        with _lock:
+            raw = PluckLabelCache(cache_dir, cfg).ensure(
+                [(rec_id, str(store.audio_path(rec_id)))], workers=workers
+            )[rec_id]
+        tones = raw.notes + raw.unsure + raw.rest
+        if not any(_edit_distance(t, onset, hz) is not None for t in tones):
+            audio, sr = store.load(rec_id)
+            t = measure_tone(audio, sr, onset, hz, cfg)
+            for o in tones:
+                if o.onset < t.onset < o.end and abs(1200 * np.log2(o.hz / t.hz)) <= EDIT_CENTS:
+                    raise ValueError(
+                        f"{o.hz:.0f} Hz from {o.onset:.2f} s still sounds at {t.onset:.2f} s: "
+                        "correct that tone instead"
+                    )
+            edit.tone = PluckTone(
+                **{k: round(float(getattr(t, k)), 4) for k in PluckTone.model_fields}
+            )
+    return store.set_pluck_edits(rec_id, [*edits, edit])

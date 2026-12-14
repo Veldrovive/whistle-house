@@ -1,0 +1,32 @@
+== dep7-warm: 76 kalimba clips; negatives: 0 recordings, 0.0 min
+setting                                | new lowC | old single | old chord | old long | overtone ev (x6.5/h) new/old | other false new/old | neg pluck ev
+deployed (wait 4, on 0.6)              | 12/18 | 36/37 | 13/15 | 28/51 |  9 /  8 |  0 /  7 | 0
+onset_wait 8                           | 14/18 | 36/37 | 13/15 | 28/51 |  9 /  8 |  0 / 10 | 0
+onset_wait 16                          | 16/18 | 37/37 | 13/15 | 28/51 |  9 /  8 |  0 / 11 | 0
+onset_wait 25                          | 17/18 | 37/37 | 13/15 | 28/51 |  9 /  8 |  0 / 11 | 0
+on 0.3                                 | 14/18 | 36/37 | 13/15 | 28/51 |  9 /  8 |  0 /  7 | 0
+on 0.0 (presence ignored)              | 16/18 | 36/37 | 13/15 | 28/51 |  9 /  8 |  0 /  8 | 0
+onset_wait 25 + on 0.3                 | 17/18 | 37/37 | 13/15 | 28/51 |  9 /  8 |  0 / 10 | 0
+min_dur 0.3                            | 12/18 | 35/37 | 13/15 | 28/51 |  0 /  5 |  0 /  7 | 0
+ovt filter                             | 12/18 | 36/37 | 13/15 | 28/51 |  1 /  5 |  0 /  7 | 0
+ovt+harm filter                        | 12/18 | 35/37 | 13/15 | 28/51 |  1 /  3 |  0 /  7 | 0
+onset_wait 25 + ovt filter             | 17/18 | 37/37 | 13/15 | 28/51 |  1 /  5 |  0 / 11 | 0
+onset_wait 25 + on 0.3 + ovt filter    | 17/18 | 37/37 | 13/15 | 28/51 |  2 /  6 |  0 / 10 | 0
+note_threshold 0.85                    |  0/18 | 13/37 |  2/15 | 15/51 |  0 /  3 |  0 /  1 | 0
+onset_threshold 0.75                   | 12/18 | 30/37 | 10/15 | 24/51 |  2 /  5 |  0 /  3 | 0
+== dep7new: 76 kalimba clips; negatives: 0 recordings, 0.0 min
+setting                                | new lowC | old single | old chord | old long | overtone ev (x6.5/h) new/old | other false new/old | neg pluck ev
+deployed (wait 4, on 0.6)              | 15/18 | 36/37 | 13/15 | 28/51 |  7 /  8 |  0 /  9 | 0
+onset_wait 8                           | 15/18 | 36/37 | 13/15 | 28/51 |  7 /  8 |  0 / 12 | 0
+onset_wait 16                          | 17/18 | 37/37 | 13/15 | 28/51 |  7 /  8 |  0 / 12 | 0
+onset_wait 25                          | 18/18 | 37/37 | 13/15 | 28/51 |  7 /  8 |  0 / 12 | 0
+on 0.3                                 | 16/18 | 36/37 | 13/15 | 28/51 |  7 /  8 |  0 /  9 | 0
+on 0.0 (presence ignored)              | 18/18 | 36/37 | 13/15 | 28/51 |  7 /  8 |  0 /  9 | 0
+onset_wait 25 + on 0.3                 | 17/18 | 37/37 | 13/15 | 28/51 |  7 /  8 |  0 / 11 | 0
+min_dur 0.3                            | 15/18 | 35/37 | 13/15 | 27/51 |  0 /  5 |  0 /  8 | 0
+ovt filter                             | 15/18 | 36/37 | 13/15 | 28/51 |  1 /  5 |  0 /  9 | 0
+ovt+harm filter                        | 15/18 | 36/37 | 13/15 | 28/51 |  1 /  3 |  0 /  9 | 0
+onset_wait 25 + ovt filter             | 18/18 | 37/37 | 13/15 | 28/51 |  1 /  5 |  0 / 12 | 0
+onset_wait 25 + on 0.3 + ovt filter    | 17/18 | 37/37 | 13/15 | 28/51 |  1 /  5 |  0 / 11 | 0
+note_threshold 0.85                    |  0/18 | 14/37 |  2/15 | 15/51 |  0 /  3 |  0 /  1 | 0
+onset_threshold 0.75                   | 14/18 | 30/37 | 10/15 | 24/51 |  1 /  5 |  0 /  3 | 0

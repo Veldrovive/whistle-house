@@ -378,9 +378,14 @@ def test_train_pluck_class_then_detect_and_export(tmp_path):
     assert set(a.onsets) == set(CLASSES) and all(a.onsets[k] for k in CLASSES)
 
     def sure(r, k):  # to float round-off: leave out the peaks that sit on the threshold
-        return [(round(t, 3), round(hz)) for t, hz, prob in r.onsets[k] if prob > 0.52]
+        return [(round(t, 3), hz) for t, hz, prob in r.onsets[k] if prob > 0.52]
 
-    assert all(sure(a, k) == sure(b, k) for k in CLASSES)
+    def same_onsets(x, y):  # pitches to float round-off (a peak can sit on a .5 Hz boundary)
+        return [t for t, _ in x] == [t for t, _ in y] and np.allclose(
+            [hz for _, hz in x], [hz for _, hz in y], rtol=1e-4
+        )
+
+    assert all(same_onsets(sure(a, k), sure(b, k)) for k in CLASSES)
     t, hz, prob = a.onsets["whistle"][0]
     assert -0.1 <= t <= 3 and 60 <= hz <= 4000 and 0.5 <= prob <= 1
     assert not same(key(run(4096, needs_onset=False)), key(a))

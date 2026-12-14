@@ -174,8 +174,17 @@ class RingingTracker:
     ``needs_onset`` only when an onset was seen at that pitch in this frame or the
     ``onset_wait`` frames before. An onset at the pitch of a live note that has lasted
     ``refractory`` frames ends it and starts the next one: the same note plucked again.
-    An event starts at its onset and ends when the pitch has been gone for more than
-    ``max_gap_frames``; notes shorter than ``min_duration_s`` are dropped."""
+    An event starts at its onset (also when its pitch only showed frames later) and ends
+    when the pitch has been gone for more than ``max_gap_frames``; notes shorter than
+    ``min_duration_s`` are dropped.
+
+    An onset fires for a few frames in a row; that run is one onset, timed by its first
+    frame. With a long ``onset_wait`` an onset can still be waiting when its pitch is
+    plucked again: an onset at that pitch after a gap, once the waiting one is more than
+    ``ONSET_RUN`` frames old, replaces it (the new pluck is timed from its own onset). With
+    ``onset_wait`` <= ``ONSET_RUN`` no onset waits that long, so nothing changes there."""
+
+    ONSET_RUN = 4  # frames; longer waits than this are where a waiting onset is replaced
 
     def __init__(
         self,
@@ -201,7 +210,8 @@ class RingingTracker:
     def reset(self) -> None:
         self.tracks: list[_Track] = []
         self._age: list[int] = []  # frames since each track began
-        self._pending: list[list] = []  # onsets not yet used: [hz, time, frames waited]
+        # onsets not yet used: [hz, time, frames waited, frames since the onset last fired]
+        self._pending: list[list] = []
 
     def _finish(self, tr: _Track) -> WhistleEvent | None:
         if tr.points[-1].t - tr.points[0].t < self.min_duration:
@@ -220,8 +230,13 @@ class RingingTracker:
         finished: list[WhistleEvent] = []
         near = lambda a, b: abs(semitones(a, b)) <= self.same
         for hz in onsets:
-            if not any(near(hz, o[0]) for o in self._pending):  # one onset lasts a few frames
-                self._pending.append([hz, t, 0])
+            old = next((o for o in self._pending if near(hz, o[0])), None)
+            if old is None:
+                self._pending.append([hz, t, 0, 0])
+            elif old[2] > self.ONSET_RUN and old[3] > 1:  # a new pluck while one still waits
+                old[:] = [hz, t, 0, 0]
+            else:  # one onset lasts a few frames
+                old[3] = 0
         # the same note plucked again: an onset at the pitch of a note that is not new
         for i, tr in enumerate(self.tracks):
             hit = next((o for o in self._pending if o[2] == 0 and near(o[0], tr.last_hz)), None)
@@ -271,6 +286,7 @@ class RingingTracker:
         self.tracks, self._age = alive, ages
         for o in self._pending:
             o[2] += 1
+            o[3] += 1
         self._pending = [o for o in self._pending if o[2] <= self.onset_wait]
         return finished
 

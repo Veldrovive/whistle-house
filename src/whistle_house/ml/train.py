@@ -148,6 +148,10 @@ class TrainConfig:
     mix: str = "mic"  # data mix preset: mic | pretrain | finetune (data/training.MIX_PRESETS)
     # channel / room simulation laid over the mix: v1 | channel | room (AUGMENT_PRESETS)
     augment: str = "v1"
+    # synthesiser of the synthetic plucked notes (data/training.PLUCK_SYNTHS): v2 (2026-12-14)
+    # | v1 (2026-12-04). Only matters with the pluck class. A run recorded before this setting
+    # existed used v1.
+    pluck_synth: str = "v2"
     external: list[str] = field(default_factory=list)  # external dataset names to use
     init_from: str | None = None  # checkpoint to fine-tune from (path or name in models/)
     patience: int = 0  # stop after this many validations without a better val F1 (0 = never)
@@ -554,6 +558,9 @@ def _resolve_checkpoint(ref: str, paths: Paths) -> Path:
 # TrainConfig fields that may differ when a run is resumed (they don't change what is learned)
 _CALIBRATION_BATCHES = 50  # training batches that set a quantised model's grids
 _RESUME_FREE = {"device", "workers", "patience", "wandb_project", "wandb_group", "log_every"}
+# TrainConfig fields whose default changed when they were added: what a run recorded before
+# them did
+_OLD_DEFAULTS = {"pluck_synth": "v1"}
 
 
 def _atomic_save(obj, path: Path) -> None:
@@ -563,11 +570,21 @@ def _atomic_save(obj, path: Path) -> None:
 
 
 def _load_resume(path: Path, frontend: dict, cfg: TrainConfig) -> dict:
+    """The resume state at ``path``, if the run's settings match ``cfg``. A field of
+    ``_OLD_DEFAULTS`` the run was recorded without is set on ``cfg`` to its old value."""
     rs = torch.load(path, map_location="cpu", weights_only=False)
     if rs["frontend"] != frontend:
         raise ValueError(f"{path}: the run was started on a different front-end; can't resume")
-    # a state written before a setting existed ran with that setting's default
-    old, new = {**asdict(TrainConfig()), **rs["status"]["config"]}, asdict(cfg)
+    # a state written before a setting existed ran with that setting's default, except for
+    # those whose old behaviour is not the default (_OLD_DEFAULTS); the run continues with
+    # what it was started with
+    saved = rs["status"]["config"]
+    for k, v in _OLD_DEFAULTS.items():
+        if k not in saved:
+            if getattr(cfg, k) != v:
+                log.info("%s: run started before %s existed: continuing with %r", path, k, v)
+            setattr(cfg, k, v)
+    old, new = {**asdict(TrainConfig()), **_OLD_DEFAULTS, **saved}, asdict(cfg)
     changed = sorted(k for k in new if k not in _RESUME_FREE and old.get(k) != new[k])
     if changed:
         diff = ", ".join(f"{k}: {old.get(k)!r} -> {new[k]!r}" for k in changed)
@@ -595,7 +612,11 @@ def train(
     if rs is not None:
         status = rs["status"]
         status["state"] = "preparing"
-        status["config"] = asdict(cfg)
+        # a setting the run was recorded without stays out, so that the same command (whose
+        # default for it may be another value) resumes it again after the next crash
+        status["config"] = {
+            k: v for k, v in asdict(cfg).items() if k not in _OLD_DEFAULTS or k in status["config"]
+        }
         status.setdefault("resumed", []).append({"epoch": rs["epoch"], "time": time.time()})
         status.pop("error", None)
         log.info("resuming %s after epoch %d (best f1 %.4f)", name, rs["epoch"], rs["best"])
@@ -652,7 +673,7 @@ def train(
         status["onsets"] = list(onsets)
         status["aux"] = list(aux)
         net_cfg = init[1].cfg if init is not None else WhistleNetConfig(**_arch_settings(cfg))
-        gcfg = config_for_mix(cfg.mix, classes, cfg.augment, aux=aux)
+        gcfg = config_for_mix(cfg.mix, classes, cfg.augment, aux=aux, pluck_synth=cfg.pluck_synth)
         window_s = _window_seconds(net_cfg, spec, paths.root, gcfg.window_s)
         gcfg = replace(gcfg, window_s=window_s)
         status["window_s"] = window_s
@@ -825,6 +846,7 @@ def train(
                 "metrics": metrics,
                 "mix": cfg.mix,
                 "augment": cfg.augment,
+                "pluck_synth": cfg.pluck_synth,
                 "external": cfg.external,
                 "data": status["data"],
             }

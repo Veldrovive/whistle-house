@@ -14,6 +14,11 @@ matter for the learned detector:
 * ``speech``   - talking with no whistling (the v1 false-trigger problem - collect lots!)
 * ``noise``    - TV, music, kitchen, door slams, ... anything that isn't whistling
 * ``silence``  - room tone
+* ``kalimba`` / ``pluck`` - notes that ring (``data/pluck_labels.py`` labels them). Hand
+  corrections of those labels are kept here, in ``pluck_edits``, never in the label cache
+  (which is recomputed whenever the labeller changes). A recording tagged ``take`` holds many
+  plucks in a row; clips cut from it (``data/takes.py``) point back with ``parent_id`` and
+  ``parent_offset``.
 """
 
 from __future__ import annotations
@@ -51,6 +56,31 @@ class Segment(BaseModel):
     label: str
 
 
+class PluckTone(BaseModel):
+    """A tone measured from the audio when a correction added a note the labeller has not."""
+
+    onset: float
+    end: float
+    hz: float
+    level: float = 0.0  # dB, as the labeller measures it
+    snr: float = 0.0  # dB over the room
+    rate: float = 0.0  # dB/s of decay
+
+
+class PluckEdit(BaseModel):
+    """A hand correction of the plucked-note labels: the tone starting near `onset` at
+    about `hz` is a note (`note`) or is not (`rest`)."""
+
+    verdict: Literal["note", "rest"]
+    onset: float
+    hz: float
+    tone: PluckTone | None = None  # set when the labeller had no tone there
+    # "hand": the owner's. "take": set when the clip was cut from a take, keeping what the
+    # take's labels (with the decay cue of that time) said of a tone the clip's own raw
+    # labels leave unsure, so a later refit of the cue cannot change a committed clip
+    by: Literal["hand", "take"] = "hand"
+
+
 class Recording(BaseModel):
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
     created: str = Field(default_factory=lambda: datetime.now(UTC).isoformat(timespec="seconds"))
@@ -64,6 +94,9 @@ class Recording(BaseModel):
     tags: list[str] = Field(default_factory=list)
     segments: list[Segment] = Field(default_factory=list)
     split: Split | None = None
+    pluck_edits: list[PluckEdit] = Field(default_factory=list)
+    parent_id: str | None = None  # a clip cut from a take: the take's id ...
+    parent_offset: float | None = None  # ... and where in it the clip starts (s)
 
 
 class RecordingUpdate(BaseModel):
@@ -88,7 +121,12 @@ class RecordingStore:
         return self.dir / f"{rec_id}.json"
 
     def _write_meta(self, rec: Recording) -> None:
-        self._meta_path(rec.id).write_text(json.dumps(rec.model_dump(mode="json"), indent=2))
+        """Atomic: a crash mid-write leaves the old file, never half of one (the tmp file is
+        not a ``*.json``, so ``list`` never sees it)."""
+        path = self._meta_path(rec.id)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(rec.model_dump(mode="json"), indent=2))
+        tmp.replace(path)
 
     def add(self, samples: np.ndarray, sample_rate: int, **meta) -> Recording:
         rec = Recording(sample_rate=sample_rate, duration=len(samples) / sample_rate, **meta)
@@ -117,6 +155,12 @@ class RecordingStore:
         with self._lock:
             rec = self.get(rec_id)
             rec = rec.model_copy(update=upd.model_dump(exclude_unset=True))
+            self._write_meta(rec)
+            return rec
+
+    def set_pluck_edits(self, rec_id: str, edits: list[PluckEdit]) -> Recording:
+        with self._lock:
+            rec = self.get(rec_id).model_copy(update={"pluck_edits": edits})
             self._write_meta(rec)
             return rec
 

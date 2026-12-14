@@ -142,3 +142,48 @@ def test_room_mic_preset_only_changes_the_mic_weight():
     assert mic.interferer_weights["mic"] == 3 * room.interferer_weights["mic"]
     mic.interferer_weights["mic"] = room.interferer_weights["mic"]
     assert mic == room
+
+
+def test_a_run_recorded_before_pluck_synth_resumes_with_v1(tmp_path, monkeypatch):
+    """`pluck_synth` came with v2 as its default; a run recorded without it used v1. The same
+    command (default v2) resumes it, with v1, also after a second crash."""
+    paths, _ = _store_with_hums(tmp_path)
+    state = paths.resume_state("old")
+    used = []
+    real = train_mod.config_for_mix
+
+    def spy(*a, **kw):
+        used.append(kw.get("pluck_synth"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(train_mod, "config_for_mix", spy)
+
+    def forget_setting():  # as a resume state written before the setting existed
+        saved = torch.load(state, weights_only=False)
+        del saved["status"]["config"]["pluck_synth"]
+        torch.save(saved, state)
+
+    cfg = TrainConfig(**TINY)
+    assert cfg.pluck_synth == "v2"
+    with monkeypatch.context() as m:
+        _crash_at_step(m, 3)
+        with pytest.raises(Crash):
+            train(LOG_SPEC, paths, "old", cfg)
+    forget_setting()
+    with monkeypatch.context() as m:
+        _crash_at_step(m, 1)  # crashes again in its first step after resuming
+        with pytest.raises(Crash):
+            train(LOG_SPEC, paths, "old", TrainConfig(**TINY), resume=True)
+    assert used == ["v2", "v1"]
+    assert "pluck_synth" not in json.loads((paths.models / "old.json").read_text())["config"]
+    train(LOG_SPEC, paths, "old", TrainConfig(**TINY), resume=True)
+    assert used[-1] == "v1"
+    assert json.loads((paths.models / "old.json").read_text())["state"] == "done"
+
+    # a run recorded with the setting is held to it
+    with monkeypatch.context() as m:
+        _crash_at_step(m, 3)
+        with pytest.raises(Crash):
+            train(LOG_SPEC, paths, "new", cfg)
+    with pytest.raises(ValueError, match="pluck_synth"):
+        train(LOG_SPEC, paths, "new", TrainConfig(**TINY, pluck_synth="v1"), resume=True)

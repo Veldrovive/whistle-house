@@ -176,3 +176,43 @@ def test_resume_training_endpoint(tmp_path, monkeypatch):
     assert "--resume" in cmd and cmd[cmd.index("--pipeline") + 1] == "hum-log"
     assert cmd[cmd.index("--external") + 1] == "musan,esc50" and "--init-from" not in cmd
     assert cmd[cmd.index("--steps-per-epoch") + 1] == "500" and i > 0
+    assert cmd[cmd.index("--pluck-synth") + 1] == "v1"  # recorded before the option: v1
+
+
+def test_analyze_time_range(tmp_path):
+    """`start` / `end` analyse only that part of a recording, on the recording's own clock:
+    the frames are those of the whole-clip analysis there (the pipeline starts 2 s early)."""
+    app = create_app(Paths(tmp_path), live=False)
+    with TestClient(app) as c:
+        audio = synth_whistle(SR, 12.0, np.random.default_rng(3), n_notes=6).audio
+        rec = c.post(
+            "/api/recordings/upload",
+            files={"file": ("a.wav", _wav(audio), "audio/wav")},
+            data={"label": "whistle"},
+        ).json()
+        whole = c.post("/api/analyze", json={"recording_id": rec["id"]}).json()
+        part = c.post(
+            "/api/analyze", json={"recording_id": rec["id"], "start": 5.0, "end": 9.0}
+        ).json()
+        t_whole = np.array(whole["raw"]["times"])
+        t_part = np.array(part["raw"]["times"])
+        assert t_part[0] >= 5.0 and t_part[0] < 5.0 + 0.2
+        assert t_part[-1] <= 9.0 and t_part[-1] > 9.0 - 0.3
+        assert len(part["scores"]) == part["filtered"]["n_frames"]
+
+        def frames(res: dict, times: np.ndarray) -> np.ndarray:
+            v = np.frombuffer(base64.b64decode(res["raw"]["values"]), "<f4")
+            return v.reshape(len(times), res["raw"]["n_bins"])
+
+        # same frame grid (the cut is on a hop boundary) and the same transform output
+        i0 = int(np.argmin(np.abs(t_whole - t_part[0])))
+        assert np.allclose(t_whole[i0 : i0 + len(t_part)], t_part, atol=1e-6)
+        np.testing.assert_allclose(
+            frames(part, t_part)[5:], frames(whole, t_whole)[i0 + 5 : i0 + len(t_part)], atol=1e-3
+        )
+        # events are on the recording's clock and none ends before the window
+        assert part["events"] and all(e["end"] >= 5.0 for e in part["events"])
+        assert all(5.0 - 3 < e["start"] < 9.0 for e in part["events"])
+        # no range: unchanged
+        again = c.post("/api/analyze", json={"recording_id": rec["id"]}).json()
+        assert again["raw"]["times"] == whole["raw"]["times"]

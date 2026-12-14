@@ -154,6 +154,7 @@ export function Models() {
     keep: 'best',
     speech_head: false,
     pluck: false,
+    pluck_synth: 'v2',
     onsets: false,
     external: [] as string[],
     init_from: '',
@@ -260,6 +261,17 @@ export function Models() {
               onChange={(e) => setForm({ ...form, pluck: e.target.checked })}
             />{' '}
             plucked notes
+          </label>
+          <label title="How the synthetic plucked notes are made: only used for a model that detects plucked notes ('plucked notes' ticked, or fine-tuning a model that has them). v2 (since 2026-12-14): each training example invents an instrument and a way of playing it, with partials that take 2-40 ms to swell, a click at the pluck that is louder, longer and brighter than before and that hardly gets quieter when a note is plucked softly, a tine overtone that can be as loud as the note and that dies by its own pitch, a few weak partials above it, and tones of other tines ringing along that can last as long as a note. These were measured on real kalimba notes, and made wider so the model learns kalimbas it has never heard. v1: the synthetic notes of 2026-12-04, to repeat an older run.">
+            synthetic plucks{' '}
+            <select
+              value={form.pluck_synth}
+              disabled={!form.pluck && !form.init_from}
+              onChange={(e) => setForm({ ...form, pluck_synth: e.target.value })}
+            >
+              <option>v2</option>
+              <option>v1</option>
+            </select>
           </label>
           <label title="Give every kind an onset output: a map over the frequency bins that says where a note starts and at which pitch. Plucked notes always have one (the detector starts a note there and tells a note plucked again from one that rings on). For whistles and hums the detector does not use it yet; the spectrograms on the Live and Data pages draw it as short ticks. When fine-tuning, the outputs are added to a checkpoint that lacks them.">
             <input
@@ -416,6 +428,7 @@ export function Models() {
             <span className={`tag state-${m.state}`}>{m.running ? 'running' : m.state}</span>
             <span className="muted small">
               pipeline {m.pipeline} · {m.classes ? `detects ${m.classes.join(' + ')} · ` : ''}
+              {m.classes?.includes('pluck') ? `synthetic plucks ${m.config.pluck_synth ?? 'v1'} · ` : ''}
               {m.device ?? ''} · {m.params ? `${m.params} params` : ''} ·{' '}
               {m.has_checkpoint ? `checkpoint ${m.name}.pt` : 'no checkpoint'}
             </span>

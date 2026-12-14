@@ -104,11 +104,14 @@ src/whistle_house/
                      MicSource resamples when the device can't run at the pipeline rate),
                      render.py (filtered frames -> audio: the "Processed" playback in the manager)
   data/
-    store.py         recordings: data/recordings/<id>.wav + <id>.json (label, tune, segments, split)
+    store.py         recordings: data/recordings/<id>.wav + <id>.json (label, tune, segments, split;
+                     `pluck_edits` = hand corrections, `parent_id` / `parent_offset` = cut from
+                     a take); metadata written atomically
     augment.py       mix_at_snr, gain/EQ/reverb/saturate, random_channel + room_reverb (the `room`
                      recipe), synth_background (steady room noise + mains hum / fan tones, the
                      `*-gate` recipes), synth_whistle, synth_hum, synth_pseudo_speech,
-                     synth_pluck (one ringing note: a tine or a string),
+                     synth_pluck (one ringing note: a tine or a string; with a PluckVoice
+                     = `pluck_synth` v2, see "The `pluck` class"),
                      labelled-clip augmentation (splice_notes, warp_clip, reverse/envelope)
     perform.py       simulated performances of a Score (key, tempo, slides, sloppiness) as a
                      pitch curve -> events through the real ContourTracker; for recognizer tests.
@@ -124,7 +127,12 @@ src/whistle_house/
                      examples mixed from single-note clips / synthetic instruments
     pluck_labels.py  note labels for clips of notes that ring (`kalimba`, `pluck`): steady
                      decaying tones grouped into plucks, no tuning goes in; numpy / scipy
-                     only, cached per clip (see "Plucked-note labels")
+                     only, cached per clip (see "Plucked-note labels"); hand corrections
+                     (`apply_edits`, `edit_recording`, `measure_tone`)
+    takes.py         a take (many plucks in one recording) cut into one clip per pluck:
+                     plucks + statuses, `commit` (stores a clip only if it labels as its
+                     pluck), coverage by pitch and loudness, `TakeJobs` (background
+                     labelling); see "Corrections and takes"
     hum_labels.py    pYIN hum pitch labels (offline, librosa), harmonic-level profile
   external/          external datasets: base.py (download/prepare/manifest framework),
                      datasets.py (mlend_whistles, mlend_hums, musan, esc50, demand)
@@ -147,12 +155,15 @@ src/whistle_house/
                      its watchdog reopens the mic after an error or 10 s without audio)
 manager/             Vite + React + TS manager website
   src/api.ts         typed client — mirror of server/app.py routes
-  src/pages/         Live, Data, Tunes, Pipelines, Models, Outputs
+  src/pages/         Live, Data, Takes (record a take of plucks, review and correct it, cut it
+                     into clips; /takes/<id>), Tunes, Pipelines, Models, Outputs
+  src/lib/pluckEditor.ts  which note-label tones to show + the corrections' state and calls
   src/lib/score.ts   pitch spelling, note values, bar lines, WebAudio playback of a Score
   src/components/    ScoreEditor (sheet-music editor with chords and the exact-pitch switch,
                      VexFlow; lazy-loaded, ~900 kB with its music font), Spectrogram (canvas + SVG overlays), SchemaForm, AnalysisView
                      (spectrograms + Original/Processed playback; pYIN pitch over `hum`
-                     clips, note labels over `kalimba` / `pluck` clips), RecordPanel,
+                     clips, note labels over `kalimba` / `pluck` clips), PluckLabels
+                     (hand corrections of those labels: Data page and take review), RecordPanel,
                      NoiseProfilePanel (extra controls under a spectral_gate / adaptive_gate
                      filter), AdaptiveGateLive (Live page: which background the room is in) (collapsed
                      to one line by default), NoiseProfiles (Data page: make a profile from a
@@ -162,11 +173,14 @@ tests/               pytest: transform parity (v1 + librosa), pipeline, tunes, n
                      overtone rejection (test_overtones.py), written tunes against simulated
                      performances (test_score_align.py), plucked performances, chords and
                      exact pitch on onsets (test_onsets.py), plucked-note labeller on
-                     synthetic tines (test_pluck_labels.py), the `pluck` class: labels,
+                     synthetic tines (test_pluck_labels.py), hand corrections
+                     (test_pluck_edits.py), takes cut into clips (test_takes.py), the `pluck` class: labels,
                      onset output, targets, chord decoding (test_pluck_training.py),
+                     the v2 synthetic plucked notes (test_synth_pluck_v2.py),
+                     how long a pluck onset waits for its pitch (test_onset_wait.py),
                      model report (test_inspect.py),
                      ONNX export == torch + thread limit (test_onnx.py),
-                     mic watchdog (test_engine_watchdog.py), adaptive_gate (test_adaptive_gate.py),
+                     mic watchdog + recording cap (test_engine_watchdog.py), adaptive_gate (test_adaptive_gate.py),
                      speech output + speech hold (test_speech_head.py),
                      room backgrounds + gated training examples (test_gate_augment.py),
                      fixed-point simulation, activation / width options (test_quant.py;
@@ -202,6 +216,8 @@ uv run whistle-house train-detector ... --augment room-gate   # (fine-tune: room
 uv run whistle-house train-detector ... --add-classes pluck   # + plucked notes (kalimba,
                                                # pizzicato): chords, an onset output; with
                                                # --init-from the class is added to the checkpoint
+uv run whistle-house train-detector ... --pluck-synth v1   # the synthetic plucked notes of
+                                               # 2026-12-04, to repeat an old run (default: v2)
 uv run whistle-house train-detector ... --onsets all   # an onset output for every class (pluck
                                                # always has one); drawn on the spectrograms
 uv run whistle-house train-detector ... --aux speech   # + a speech output (presence only); the
@@ -431,8 +447,145 @@ with different flags than it had (look at the pane for the last command line).
   the rejected tones listed): `GET /api/recordings/<id>/pluck-notes`. The first request
   labels every clip of that label (0.6 s per clip on a Mac; in two worker processes, so
   the live engine's thread is left alone: on dirk 36 s for the 58 kalimba clips with the
-  service live and the engine running throughout, 12 ms per request once cached). Nothing trains on these labels
-  Known gap: a loud sound over a ringing note cuts it in two (module docstring).
+  service live and the engine running throughout, 12 ms per request once cached).
+  **Soft plucks** (2026-12-07, notebook `2026-12-07-low-c.md`): a tone that is a pluck of
+  its own is a note from `note_snr` (35 dB over the room), or from `owned_snr` (30 dB) when
+  the tine overtone it set off (5-7.3x) confirms the pluck and nothing louder started with
+  it. 5 of 18 soft-to-hard plucks of the lowest tine ("C Test" clips, 2026-12-08) measured
+  30-32 dB and were rejected. On the 76 kalimba clips the rule changes exactly five: 4 of
+  those 18 become single notes (13 -> 17; `2040fa9ef018` stays out, its C is 32.1 dB but its
+  overtone is not found), and a G4 in the melody `871d5be62caf` (3.87 s, 31.8 dB) becomes a
+  note. The 2026-12-04 clips keep 43 of 43 single-note clips at one note (42 without an
+  unsure tone) and 11 of 12 chords at two notes. Kalimba-specific: a plucked string sets
+  off no such overtone, so for strings the 35 dB holds. A soft pluck near 30 dB can fall
+  either side from one recording to another (the room is measured per recording: the
+  soft C of `f97255b72bf5`, 30.4 dB in its own clip, measured 29.2 dB inside a take).
+  **Long recordings**: the spectrum is computed in blocks and the pluck timing only around
+  each pluck (same labels on all 76 clips and on a 92 s take as before), so a 4.7-minute
+  signal labels in 37 s with a 0.56 GB peak on the Mac (before: 81 s, 5.4 GB); time and
+  memory grow linearly. Not measured on the Pi.
+  Known gap: a loud sound over a ringing note cuts it in two (module docstring). The
+  labeller is sensitive to where a clip starts by a fraction of a frame: cut 0.4 ms off
+  its 256-sample grid, a clip once lost its fundamental and another was timed 24 ms early
+  (so `takes.py` cuts on the grid).
+* **Corrections and takes** (2026-12-07; `data/pluck_labels.py`,
+  `data/takes.py`).
+  *Corrections*: the owner can say a tone is a note or is not. A correction (`PluckEdit`:
+  verdict `note` / `rest`, onset, Hz) is stored in the recording's json
+  (`Recording.pluck_edits`), never in the label cache, so it survives any change of the
+  labeller. `label_recordings` applies them on top of the cached labeller output, before
+  the decay fit (a note confirmed by hand counts in it, the cue never changes a tone set by
+  hand): the tone starting within 0.1 s and 50 cents (the nearest) moves to `notes` or to
+  `rest` ("not a note (set by hand)"), flagged `by_hand`. A `note` where the labeller has
+  no tone stores the tone `measure_tone` measures from the audio (pitch of the strongest
+  peak within 50 cents, start, end, level, decay; at least 20 dB over the room and its
+  surroundings, steady within 20 cents, not already sounding) and is refused otherwise.
+  Every consumer sees corrected labels (training, the `pluck-labels` CLI, the API). In
+  training a tone set "not a note" is left out of the loss like any other tone that is
+  neither the note nor a part of it (`_mic_plucks` passes every `rest` tone but overtones
+  and harmonics as `ignore`). Checked on the real clips (a copy of dirk's data): the missed
+  low C of `2040fa9ef018` set by hand becomes a single-note training clip (59 -> 60), the
+  G4 of `871d5be62caf` removed, a 431.5 Hz tone the labeller has none for added in the
+  chord `d87e8f497d5e`; a note asked for in silence, in the middle of a ringing note, and
+  on six faint tones under 200-1030 Hz refused; all three corrections hold after the label
+  cache is deleted, and `auto` restores the labeller's labels. Routes: `GET
+  /api/recordings/<id>/pluck-notes` (+ `by_hand`, `edits`), `POST` / `DELETE
+  /api/recordings/<id>/pluck-edits`.
+  *Takes*: a recording with the instrument's label and the tag `take`, many plucks each
+  left to ring out (the engine keeps at most `RECORD_MAX_S` = 10 minutes of a recording,
+  10.6 MB a minute in memory). Takes are labelled like clips (in a worker process, in the
+  background: `TakeJobs`), are left out of the decay fit (their plucks are also in the
+  clips cut from them; the cue is still applied to them) and are never training clips.
+  Plucks (notes starting together) get a status: `cuttable`, `overlaps` (an earlier note,
+  or a soft pluck the labeller left "too weak", still rings 0.3 s before it, or the next
+  pluck comes before it has died away by 20 dB), `edge`, `unsure` (settle it with a
+  correction on the take), `weak` or `added`. `weak` is a soft pluck the labeller left
+  "too weak for a note" (a pluck of its own): its tone is listed among the pluck's notes
+  with `weak: true`, the reason gives its level, the level needed and what it would be
+  once confirmed; a hand correction (`note`) makes it a pluck like any other, and a commit
+  never cuts it before that. A clip starts 0.5 s before its pluck, on the
+  labeller's frame grid, and ends before the next pluck or 0.5 s after it has rung out.
+  **Invariant:** `commit` stores a clip only if, labelled on its own (with the take's
+  corrections that fall inside and the label's decay cue), it is exactly its pluck (same
+  number of certain notes, each within 5 cents and 20 ms, no unsure tone); the take is
+  never changed; a pluck with a clip already cut is `added`, so a second commit adds
+  nothing. A tone that is unsure in the cut clip's own labels and that the label's decay
+  cue settled at commit is stored on the clip as a correction with `by: "take"` (hand
+  corrections have `by: "hand"`; only these flag tones `by_hand`): the take is where the
+  clip's labels were reviewed, so a later refit of the cue (more clips of the label)
+  cannot change a committed clip. `DELETE pluck-edits` clears both kinds. Coverage (`GET /api/pluck-coverage`): the single-note clips of a label by
+  pitch (clusters 40 cents apart, from the data) and loudness (soft < 38 dB over the room
+  <= medium < 50 <= loud). Checked on a 90 s take built from 41 real clips (40 single
+  notes and a chord, two of them mixed in 0.9 s after a low note that still rang): 40
+  plucks found, each within 15 ms of its source clip's onset; 35 cuttable, the two late
+  ones and the two they overlapped `overlaps`, and the chord too (the next clip came when
+  its 333 Hz had died away by 16 dB); 35 clips added and none skipped, each labelled as its
+  source clip's note within 0.2 cents and -6 to +10 ms; a second commit added nothing.
+  Labelling that take and all 76 clips from nothing took 34 s on the Mac (the take alone
+  14 s), the commit 6 s. Routes: `GET /api/recordings/<id>/take` (`state` working / ready
+  / error; poll), `POST /api/recordings/<id>/take/commit`, `GET /api/pluck-coverage`.
+  Before `by: "take"`, the refit after that commit gave one of the 35 clips an unsure
+  tone back; with it (same take, fresh copy of the data) all 35 are single-note clips
+  after the refit, with labels identical to commit time (3 clips carry a `take`
+  correction). The same take lists the soft low C of `f97255b72bf5` (29.3 dB, 30 needed)
+  as `weak`; confirmed by hand it was cut as a single-note clip (30.7 dB on its own). It
+  also lists three faint tones (23-26 dB, 173-323 Hz, inside other notes) as `weak` that
+  are no plucks.
+  *Manager* (2026-12-07). **Corrections** wherever note labels are drawn (the Data page's
+  clip view and the take review): click a bar on the spectrogram, or a tone in the lists
+  under it (keyboard / touch), and the tone's card offers "It is a note" / "Not a note" /
+  "Undo correction" (= `auto`). Bars: green note, dashed orange unsure, dotted grey not
+  taken for a note (those over 30 dB, and every soft pluck "too weak for a note"), cyan =
+  a note by hand, dashed red = not a note by hand. "+ Add a note" is a mode: the next click
+  on the spectrogram posts `note` at that (time, Hz); the hint and a refusal (422, the
+  server's sentence) are shown over the spectrogram, so turning the mode on or a refusal
+  moves nothing under the next click (Esc leaves the mode). "Clear corrections" asks
+  in the page ("Yes, clear" / "Keep them") and clears both kinds, those by hand and those
+  kept from a take; the count of corrections by hand (and of those kept from a take) is shown. Each
+  change re-renders from what the POST returns. **Takes page** (nav "Takes"): instrument
+  (kalimba / pluck), an optional note, one Record / Stop button (`tags: ["take"]`), the
+  time against the 10-minute cap, a warning when `recording_full`, when the engine is not
+  live, or when another recording is running; Stop goes to the review (`/takes/<id>`,
+  survives a reload), which polls `take` while `working`. The review: counts by status, a
+  16 s window of the spectrogram (8 s on a phone) with paging, an overview strip of the
+  whole take (plucks coloured by status, click to jump), marks along the top per pluck
+  (click = select), the pluck list (time, Hz, dB over the room + band, status + reason,
+  ▶ plays the pluck's clip span, a checkbox per cuttable one, "It is a note" for `weak`,
+  note / not a note per unsure tone, a link to the clip once `added`; the selected
+  pluck's row lists each of its tones with note / not a note / undo, and a single note
+  taken away by hand stays in the list as a dashed red row with Undo), coverage (pitch x
+  soft / medium / loud, "8 +3" = what the data has + what this take would add, red =
+  none, yellow = 1-2), and "Add N clips" with a notes field (added / skipped with
+  reasons). The home page also lists the takes (newest first, counts) and the coverage of
+  a label. The Data page marks a take (and shows a link to its review instead of
+  analysing it) and a clip cut from a take (link to the take, offset); `?rec=<id>` opens
+  a recording there. `/api/analyze` takes optional `start` / `end` (s) for that window:
+  the pipeline starts up to 2 s earlier on a hop boundary, so the frames are the whole
+  clip's (`tests/test_server.py`). Checked in a browser on the Mac (server on a copy of
+  dirk's data, `serve --replay` of the 90 s test take): a 50 s take recorded through the
+  page from the replay, labelled in ~12 s (27 plucks: 19 cuttable, 3 `weak`, 4 overlaps,
+  1 edge); a `weak` pluck confirmed (it then read `overlaps`, as its reason predicted); a
+  note set "not a note" and undone; 19 clips added, none skipped, one opened on the Data
+  page; on `2040fa9ef018` the rejected low C made a note by clicking its bar, and "add a
+  note" on empty spectrum refused with the server's sentence; the 4.7-minute take
+  (uploaded, then tagged) labelled in ~45 s, paged and jumped through; phone width (375
+  px, no sideways scroll). Follow-up check: the spectrogram's box is the same before and
+  after turning "add a note" on and after a refusal (Data page and take review, desktop
+  and 375 px); a note taken away from the selected pluck's row and undone there;
+  "Clear corrections" on `2040fa9ef018` (one by hand: the low C went back to rejected)
+  and on `d763a8227e52` (one kept from its take, a 1201 Hz tone "not a note": the labels
+  did not change, today's decay cue still calls it a tone ringing along, but nothing pins
+  it any more). The manager has one (dark) theme. Not checked: touch on a real phone, the overview strip's density
+  on a 10-minute take, the input level while recording (the websocket gives none, so the
+  page shows none). An uploaded file cannot be made a take from the manager (PATCH its
+  tags). **On dirk since 2026-12-08 00:34** (files copied, manager built, service
+  restarted): the tests of the labeller, corrections, takes and the recording cap pass
+  there (no torch); relabelling the 76 kalimba clips with the new rule took 42 s with the
+  service live (two workers; one "input overflow" from the mic in that time, so the live
+  engine can drop a little audio while clips or a take are being labelled); 17 of the 18
+  "C Test" clips have one note, as on the Mac; the Takes page loads. Not done: no real
+  take has been recorded, so labelling a take on the Pi is not timed and nothing has been
+  cut there.
 * **The `pluck` class** (`--add-classes pluck`, the "plucked notes" box on the Models page;
   2026-12-04, notebook `2026-12-04-pluck-class.md`). The third class, for notes that ring:
   several pitches per frame and an onset output. The owner's requirements: no reliance on
@@ -452,9 +605,47 @@ with different flags than it had (look at the pane for the last command line).
   training material, they are the test), all played at one other speed per example
   (`p_pluck_shift`, +-7 semitones: another instrument, in tune with itself), or from
   `augment.synth_pluck` on an instrument invented per example (5-12 pitches on no grid,
-  its own decay law, tines or strings). `PLUCK_MIX` splits the class's share between the
+  its own decay law, tines or strings; `pluck_synth`, see *Synthetic notes* below).
+  `PLUCK_MIX` splits the class's share between the
   two: `pretrain` is all synthetic, `mic` 60% mic, `finetune` 35%. A pluck example holds no
   whistle or hum (one class per example, as before). No external plucked notes yet.
+  *Synthetic notes: `pluck_synth` v2* (2026-12-14, notebook `2026-12-14-synth-pluck.md`;
+  `--pluck-synth`, "synthetic plucks" on the Models page; **v2 is the default, no model has
+  been trained with it yet**). v1 is the synthesiser of 2026-12-04, kept bit for bit
+  (`synth_pluck` without a voice; a status file without the field means v1, and such a run
+  resumes with v1). Measured against the 92 single-note kalimba clips (56 of the three
+  lowest tines, 16 of them soft), a real note was inside v1's range after its first 50 ms;
+  the pluck itself was not: the click is louder, longer and brighter than v1's and grows
+  only 0.36-0.55 dB per dB of note level, and the partials take about 15 ms to rise (v1:
+  1-6 ms). Stand-ins made with v1 at a real clip's pitch, level, decay and overtone were
+  easy for `pluck-add-ft` behind the gate (presence 1.0 frames after the onset, real clips
+  5.2), and swapping bands put the difference in the first 100 ms outside the
+  fundamental's band. Overtone events are different: they happen on synthetic notes as
+  often as on real ones once the overtone is as loud and long as on this kalimba's low
+  tines (2% of clips at -20 dB against the fundamental, 50% as measured, 89% at +10), and
+  v1 rarely drew it so. v2 = `augment.PluckVoice` drawn per example (`draw_pluck_voice`):
+  partials rising as `(1 - exp(-t/tau))^2` within 2-40 ms (overtone 2-80 ms); a click
+  -32 to +12 dB against the fundamental for the example's loudest pluck that falls only
+  0.1-1 dB per dB a note is played softer (`soft_db`), from a dull thud to a bright click;
+  the overtone at one ratio per instrument, -25 to +12 dB at the start (half of the notes
+  within 3 dB of the fundamental or louder), dying at 30-150 dB/s per kHz of its own
+  frequency (real: about 60 on every tine); weak partials at 7-10x; weaker, shorter
+  harmonics; ring-along tones that can die as slowly as a plucked note; and in a chord of
+  tines no note within 80 cents of another note's overtone. The ranges are wider than
+  this kalimba on purpose. With v2, real notes outside the synthetic 1-99% range went
+  from 39 to 2 of 92 (click against the fundamental) and 24 to 4 of 50 (rise), and v2
+  stand-ins are about as hard for the deployed model as the real clips (4.5 frames, 31%
+  of clips with an overtone event against 32%). That shows v2 holds what makes real low
+  notes hard for a v1-trained model, not that a v2-trained model handles them: that needs
+  a pretrain on lgn9. Still off: soft and medium clicks sit at v2's 86th-88th percentile.
+  **Not changed, and the larger gap for soft notes:** 32 of the 92 clips are quieter than
+  any training example (`level_dbfs` -65 to -10; the clips -71 to -40), and a steady
+  floor within 31 dB of the note at its pitch is rare in pretrain. Lowering the level for
+  pluck examples only would make loudness a cue for the class, so it is a change for all
+  examples and its own run. Scripts and every table:
+  `notebook/scripts/2026-12-14-synth-pluck/` (`measure/` = acoustic features and the
+  front end's picture, real against synthetic; `probe/` = the models on real clips,
+  stand-ins and band swaps).
   *Model* (`ml/model.py`): `WhistleNetConfig.onsets` = classes with an onset map, stacked
   after the pitch maps (salience is (B, T, K + O, F); same 1x1 convolution, so ONNX export
   and the fixed-point simulation see one more channel). `add_classes` puts the class on a
@@ -471,6 +662,24 @@ with different flags than it had (look at the pane for the last command line).
   fires (`needs_onset`, `onset_threshold` 0.5), lasts while its pitch is there, and an
   onset at the pitch of a note 5 frames old ends it and starts the next. One event per
   note, as `score_align`'s `onset_kinds` expects; notes still ringing are in `active`.
+  An onset waits `onset_wait` frames (default 4 = 46 ms) for its pitch to become a
+  candidate (presence over `on_threshold`); the event still starts at the onset. On a soft
+  pluck the presence output gets there 100-250 ms after the onset, so the default misses
+  it: **use 25 for the pluck pipeline** (2026-12-08, notebook `2026-12-07-low-c.md`
+  section 5). With a wait over 4 frames, an onset still waiting when its pitch is plucked
+  again is replaced by the new one (`RingingTracker.ONSET_RUN`). Measured through the
+  real detector on the 18 soft-to-hard low-C clips, 4 -> 25: found with no filter 15 -> 18,
+  behind the seven-profile gate 14 -> 17 (after 20 s of room in front, as live: 12 -> 17),
+  behind a gate with only a fresh silence profile 16 -> 18; event starts stay 5-9 ms early
+  in the median; the 58 older kalimba clips gain one single note (37 of 37) and three
+  events at tones that ring along or a softer chord note; pluck events on the 66 other
+  recordings (24.7 min) 1 -> 2 (a crackle clip). Overtone events (9 behind the gate) are
+  unchanged: that is the model. **On dirk since 2026-12-08 01:05**: `onset_wait` 25 in the
+  `pluck-add-ft` pipeline (the file as it was: `~/whistle-house-backups/` on dirk).
+  Through the service there (`/api/analyze`, the seven-profile gate) the 18 clips went
+  from 14 found to 17, with the same 9 overtone events; still missed: `b0568d754325`.
+  Not checked: MUSAN music (not on the Mac), the kalimba played live with it,
+  re-plucks of a ringing tine (none recorded; unit tests only).
   *Onset outputs for the other classes* (`--onsets whistle,hum` or `--onsets all`; "onset
   outputs" on the Models page; added to a checkpoint with `--init-from`). `pluck` always has
   one. For a whistle or hum the target is where the tracker would start an event: the sound

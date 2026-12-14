@@ -116,6 +116,7 @@ def _train_config(args, **overrides):
             "width": args.width,
             "quant": args.quant,
             "augment": args.augment,
+            "pluck_synth": args.pluck_synth,
             "keep": args.keep,
             "classes": _classes(args.classes),
             "add_classes": _classes(args.add_classes),
@@ -356,8 +357,8 @@ def cmd_pluck_labels(args) -> None:
         how = f"{decay[0]:.3g} * hz^{decay[1]:.2f} dB/s" if decay else "not fitted (too few notes)"
         print(f"{label}: usual decay of a plucked note {how}, from {n} notes")
 
-    def fmt(t) -> str:
-        return f"{t.hz:.1f} Hz @ {t.onset:.2f} s"
+    def fmt(t) -> str:  # * = set by a hand correction
+        return f"{t.hz:.1f} Hz @ {t.onset:.2f} s" + ("*" if t.by_hand else "")
 
     for rec in sorted((store.get(i) for i in res.clips), key=lambda r: r.created):
         c = res.clips[rec.id]
@@ -562,6 +563,16 @@ def main(argv: list[str] | None = None) -> None:
             "negatives drawn 3x as often: for the fine-tune) | room-gate, room-mic-gate (the "
             "same with a steady room background under the examples and half of them passed "
             "through a noise gate: for a model used behind spectral_gate / adaptive_gate)",
+        )
+        p.add_argument(
+            "--pluck-synth",
+            default="v2",
+            choices=["v1", "v2"],
+            help="synthesiser of the synthetic plucked notes (with the pluck class): v2 "
+            "(2026-12-14: slower attacks, a louder and brighter thump that hardly shrinks on "
+            "soft plucks, a stronger and longer tine overtone, ring-along tones that can die "
+            "as slowly as a note) | v1 (the synthesiser of 2026-12-04, to repeat old runs). "
+            "Resuming a run recorded before this option existed continues it with v1",
         )
         p.add_argument(
             "--aux",

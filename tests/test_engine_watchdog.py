@@ -90,3 +90,24 @@ def test_stop_is_respected(tmp_path, monkeypatch):
     assert eng.state == "stopped"
     time.sleep(0.3)
     assert eng.state == "stopped" and FakeMic.opened == 1
+
+
+def test_a_recording_stops_growing_at_its_cap(tmp_path, monkeypatch):
+    """A take is held in memory until it stops: past RECORD_MAX_S the audio is not kept,
+    the status says so, and stop saves the first RECORD_MAX_S."""
+    FakeMic.fail_opens, FakeMic.stall = 0, threading.Event()
+    eng = _engine(tmp_path, monkeypatch)
+    sr = eng.spec.sample_rate
+    monkeypatch.setattr(engine_mod.LiveEngine, "RECORD_MAX_S", 3.3 * 1024 / sr)
+    eng.start()
+    try:
+        assert _wait(lambda: eng.state == "running")
+        eng.start_recording(label="kalimba", tags=["take"])
+        assert _wait(lambda: eng.status()["recording_full"])
+        st = eng.status()
+        assert round(st["recording_seconds"] * sr) == round(3.3 * 1024)
+        rec = eng.stop_recording()
+        assert rec.tags == ["take"] and round(rec.duration * sr) == round(3.3 * 1024)
+        assert not eng.status()["recording_full"]
+    finally:
+        eng.stop()

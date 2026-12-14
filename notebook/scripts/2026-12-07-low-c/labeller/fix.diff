@@ -1,0 +1,22 @@
+--- /Users/aidan/projects/2026/fall/whistle-house/src/whistle_house/data/pluck_labels.py	2026-12-04 19:24:08
++++ /private/tmp/claude-501/-Users-aidan-projects-2026-fall-whistle-house/2b5951ab-bee9-4152-9c6c-9026a83d85e7/scratchpad/labeller/pluck_labels_fix.py	2026-12-07 21:47:42
+@@ -88,6 +88,8 @@
+     end_db: float = 8.0  # a tone ends when it is back within this of the room
+     # a note
+     note_snr: float = 35.0
++    # a pluck of its own down to this, when the tine overtone it set off confirms the pluck
++    owned_snr: float = 30.0
+     note_s: float = 0.25
+     note_max_rate: float = 160.0  # dB/s: anything dying faster is a click or a muted pluck
+     # tones of one pluck
+@@ -404,7 +406,9 @@
+         mates = [m for m in notes if together(n, m)]
+         short = "" if cfg.fmin <= n.hz <= cfg.fmax else "out of the pitch range"
+         if not short and n.snr < cfg.note_snr:
+-            short = "too weak for a note"
++            owned = any(k.why.startswith("overtone") for k in kids.get(id(n), []))
++            if not (owned and n.snr >= cfg.owned_snr and not mates):
++                short = "too weak for a note"
+         if not short and n.end - n.onset < cfg.note_s:
+             short = "too short for a note"
+         if not short and n.rate > cfg.note_max_rate:

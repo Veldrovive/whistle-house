@@ -49,7 +49,17 @@ export type Recording = {
   tags: string[]
   segments: Segment[]
   split: 'train' | 'val' | 'test' | null
+  /** hand corrections of the plucked-note labels (kalimba / pluck clips) */
+  pluck_edits?: PluckEdit[]
+  /** a clip cut from a take: the take's id, and where in the take the clip starts (s) */
+  parent_id?: string | null
+  parent_offset?: number | null
 }
+
+/** Recordings with this tag (and the label kalimba / pluck) are takes: many plucks in a
+ *  row, cut into one clip per pluck on the Takes page. */
+export const TAKE_TAG = 'take'
+export const isTake = (r: Recording) => r.tags.includes(TAKE_TAG)
 
 export type FeatureStat = { mean: number; std: number }
 export type NoteTemplate = {
@@ -150,6 +160,18 @@ export type PluckTone = {
   rate: number // dB per second of decay
   rel: number // dB relative to the loudest note of its pluck
   why: string // set on what is not a note
+  by_hand?: boolean // set by a hand correction, not by the labeller
+}
+/** A correction of the note labels: the tone near (onset, hz) is a note or is not.
+ *  `tone`: what the server measured where the labeller had no tone. `by`: 'hand' = the
+ *  owner's; 'take' = pinned when the clip was cut from a take. `effect`: what it did. */
+export type PluckEdit = {
+  verdict: 'note' | 'rest'
+  onset: number
+  hz: number
+  tone?: PluckTone | null
+  by?: 'hand' | 'take'
+  effect?: string
 }
 /** Note labels of a recording (offline labeller for `pluck` / `kalimba` clips; nothing
  *  about the instrument's tuning goes in). `unsure`: a softer second note of a chord or
@@ -159,10 +181,52 @@ export type PluckNotes = {
   notes: PluckTone[]
   unsure: PluckTone[]
   rest: PluckTone[]
+  edits: PluckEdit[]
   decay: { c: number; a: number } | null
-  decay_notes: number
-  decay_min_notes: number
+  decay_notes?: number
+  decay_min_notes?: number
 }
+export type PluckVerdict = 'note' | 'rest' | 'auto'
+
+/** One pluck of a take (notes starting together) and whether it can be cut into a clip.
+ *  cuttable | overlaps | edge | unsure | weak (a soft pluck the labeller rejected: confirm
+ *  it as a note) | added (a clip was cut from it: child_id). */
+export type TakePluck = {
+  index: number
+  onset: number
+  end: number
+  /** weak: the soft tone of a `weak` pluck (not a note until confirmed) */
+  notes: { hz: number; snr: number; by_hand: boolean; weak?: boolean }[]
+  unsure: { hz: number; snr: number; by_hand: boolean }[]
+  status: string
+  reason: string
+  cut_start: number
+  cut_stop: number
+  child_id: string | null
+}
+/** Single-note clips of a label by pitch (clusters found in the data, no note table) and
+ *  loudness band (dB over the room). */
+export type PluckCoverage = {
+  label: string
+  clips: number
+  bands: Record<'soft' | 'medium' | 'loud', [number | null, number | null]>
+  cluster_cents?: number
+  pitches: { hz: number; count: number; soft: number; medium: number; loud: number }[]
+}
+export type TakeView =
+  | { state: 'working'; id: string; seconds: number }
+  | { state: 'error'; id: string; error: string }
+  | ({
+      state: 'ready'
+      id: string
+      label: string
+      duration: number
+      plucks: TakePluck[]
+      counts: Record<string, number>
+      coverage: PluckCoverage
+      coverage_with_take: PluckCoverage
+    } & PluckNotes)
+export type TakeCommit = { added: Recording[]; skipped: { index: number; reason: string }[] }
 
 /** Live state of one filter for the frames of a websocket "frames" message
  *  (Filter.telemetry on the server). `series` holds one entry per frame. */
@@ -221,6 +285,8 @@ export type EngineStatus = {
   sample_rate: number | null
   recording: boolean
   recording_seconds: number
+  recording_full?: boolean // past recording_max_seconds: the audio after it is not kept
+  recording_max_seconds?: number
   buffered_seconds: number
 }
 
@@ -345,6 +411,7 @@ export const api = {
   },
   recordingStats: () =>
     req<Record<string, { count: number; seconds: number }>>('GET', '/api/recordings/stats'),
+  recording: (id: string) => req<Recording>('GET', `/api/recordings/${id}`),
   updateRecording: (id: string, upd: Partial<Recording>) =>
     req<Recording>('PATCH', `/api/recordings/${id}`, upd),
   deleteRecording: (id: string) => req('DELETE', `/api/recordings/${id}`),
@@ -357,7 +424,7 @@ export const api = {
   },
   audioUrl: (id: string) => `/api/recordings/${id}/audio`,
 
-  recordStart: (meta: { label: string; tune_id?: string | null; notes?: string }) =>
+  recordStart: (meta: { label: string; tune_id?: string | null; notes?: string; tags?: string[] }) =>
     req<EngineStatus>('POST', '/api/record/start', meta),
   recordStop: () => req<Recording | null>('POST', '/api/record/stop'),
   recordCancel: () => req<EngineStatus>('POST', '/api/record/cancel'),
@@ -374,12 +441,27 @@ export const api = {
     ),
   humPitch: (id: string) => req<HumPitch>('GET', `/api/recordings/${id}/hum-pitch`),
   pluckNotes: (id: string) => req<PluckNotes>('GET', `/api/recordings/${id}/pluck-notes`),
-  analyze: (recording_id: string, pipeline?: string | PipelineSpec) =>
-    req<Analysis>(
-      'POST',
-      '/api/analyze',
-      typeof pipeline === 'object' ? { recording_id, spec: pipeline } : { recording_id, pipeline },
-    ),
+  /** Correct the note labels: the tone at (onset, hz) is a note / is not / back to the
+   *  labeller (`auto`). Where there is no tone, `note` measures one or fails (422, with a
+   *  sentence saying why). */
+  pluckEdit: (id: string, verdict: PluckVerdict, onset: number, hz: number) =>
+    req<PluckNotes>('POST', `/api/recordings/${id}/pluck-edits`, { verdict, onset, hz }),
+  clearPluckEdits: (id: string) => req<PluckNotes>('DELETE', `/api/recordings/${id}/pluck-edits`),
+  /** A take as plucks to cut; `working` while it is labelled (poll). */
+  take: (id: string) => req<TakeView>('GET', `/api/recordings/${id}/take`),
+  /** Cut plucks of a take into new recordings (null = every cuttable one). */
+  commitTake: (id: string, plucks: number[] | null, notes: string) =>
+    req<TakeCommit>('POST', `/api/recordings/${id}/take/commit`, { plucks, notes }),
+  pluckCoverage: (label: string) =>
+    req<PluckCoverage>('GET', `/api/pluck-coverage?label=${encodeURIComponent(label)}`),
+  /** Run a pipeline over a recording, or over `range` = [start, end] s of it (the frames,
+   *  events and onsets keep the recording's own times). */
+  analyze: (recording_id: string, pipeline?: string | PipelineSpec, range?: [number, number]) =>
+    req<Analysis>('POST', '/api/analyze', {
+      recording_id,
+      ...(typeof pipeline === 'object' ? { spec: pipeline } : { pipeline }),
+      ...(range ? { start: range[0], end: range[1] } : {}),
+    }),
 
   tunes: () => req<Tune[]>('GET', '/api/tunes'),
   createTune: (t: Partial<Tune>) => req<Tune>('POST', '/api/tunes', t),
@@ -412,6 +494,7 @@ export const api = {
     keep: string
     aux: string[] // presence-only outputs to train as well: 'speech'
     add_classes?: string[] // classes besides the arch's / checkpoint's own: 'pluck'
+    pluck_synth?: string // synthetic plucked notes: 'v2' (default) | 'v1' (2026-12-04)
     onsets?: string[] // classes with an onset output besides pluck, or 'all'
     external: string[]
     init_from?: string

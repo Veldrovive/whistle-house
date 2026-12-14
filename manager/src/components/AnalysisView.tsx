@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
   decodeBlock,
@@ -10,6 +10,8 @@ import {
   type Recording,
 } from '../api'
 import { useAction } from '../lib/hooks'
+import { addOverlay, findTone, listTones, specLabels, usePluckEditor } from '../lib/pluckEditor'
+import { PluckPanel } from './PluckLabels'
 import { Spectrogram } from './Spectrogram'
 
 /** Run a pipeline over a recording and show every stage's output. */
@@ -59,13 +61,15 @@ export function AnalysisView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recording.id, plucked])
-  const pluckLabels = useMemo(
-    () => pluck && [...pluck.notes, ...pluck.unsure.map((n) => ({ ...n, unsure: true }))],
-    [pluck],
-  )
+  // hand corrections: every change re-renders from the labels the server returns
+  const onPluckChanged = useCallback((p: PluckNotes) => setPluck(p), [])
+  const editor = usePluckEditor(recording.id, onPluckChanged)
+  const pluckTones = useMemo(() => (pluck ? listTones(pluck) : []), [pluck])
+  const pluckSel = findTone(pluckTones, editor.selected)
+  const pluckLabels = useMemo(() => specLabels(pluckTones, pluckSel), [pluckTones, pluckSel])
   const tone = (n: PluckTone) => `${n.hz.toFixed(1)} Hz at ${n.onset.toFixed(2)} s`
   const pluckHidden = (axis: number[]) =>
-    (pluckLabels ?? []).filter((n) => n.hz < axis[0] || n.hz > axis[axis.length - 1]).length
+    pluckTones.filter((n) => n.state !== 'rest' && (n.hz < axis[0] || n.hz > axis[axis.length - 1])).length
 
   useEffect(() => {
     setRes(null)
@@ -167,7 +171,7 @@ export function AnalysisView({
       {plucked && (
         <div
           className="small"
-          title="Offline note labels: steady tones that start abruptly and die away. Nothing about the instrument's tuning is used. Solid green bars on the transform spectrogram are notes; dashed orange ones are unsure (a softer second note of a chord, or another tine ringing along with the pluck)."
+          title="Offline note labels: steady tones that start abruptly and die away. Nothing about the instrument's tuning is used. Solid green bars on the transform spectrogram are notes; dashed orange ones are unsure (a softer second note of a chord, or another tine ringing along with the pluck); faint dotted grey ones were not taken for a note. Cyan = made a note by hand, red dashed = made 'not a note' by hand. Click a bar to correct it."
         >
           <b>Plucked notes (auto-label)</b>{' '}
           {pluckAction.busy && (
@@ -203,18 +207,7 @@ export function AnalysisView({
                   ? `decay cue on: plucked '${recording.label}' notes die at ${pluck.decay.c.toPrecision(2)} × Hz^${pluck.decay.a.toFixed(2)} dB/s (from ${pluck.decay_notes} notes)`
                   : `loudness only: the decay cue needs ${pluck.decay_min_notes} notes over an octave with the label '${recording.label}' (${pluck.decay_notes} so far)`}
               </div>
-              {pluck.rest.some((n) => n.snr >= 30) && (
-                <details>
-                  <summary className="muted">tones not taken for a note</summary>
-                  {pluck.rest
-                    .filter((n) => n.snr >= 30)
-                    .map((n, i) => (
-                      <div key={i} className="muted clickable" onClick={() => seek(n.onset - 0.2)}>
-                        {tone(n)}: {n.why}
-                      </div>
-                    ))}
-                </details>
-              )}
+              <PluckPanel data={pluck} editor={editor} seek={seek} label={recording.label} />
             </>
           )}
         </div>
@@ -234,7 +227,11 @@ export function AnalysisView({
             times={res.raw.times}
             segments={recording.segments}
             pitch={humTrack}
-            labels={pluckLabels ?? undefined}
+            labels={pluck ? pluckLabels : undefined}
+            onLabel={pluck ? (i) => editor.setSelected(pluckTones[i]) : undefined}
+            onPick={editor.adding ? (t, hz) => editor.add(t, hz) : undefined}
+            overlay={addOverlay(editor)}
+            overlayError={editor.adding && !!editor.addAct.error}
             playhead={playhead}
             onSeek={seek}
           />

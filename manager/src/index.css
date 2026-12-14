@@ -104,8 +104,71 @@ tr.sel, .item.sel { background: #24344a; }
 .spec .pitch { fill: none; stroke: #4be08a; stroke-width: 2; stroke-dasharray: 6 3; }
 .spec .label-note line { stroke: #4be08a; stroke-width: 2; }
 .spec .label-note.unsure line { stroke: #ffb347; stroke-dasharray: 5 3; }
+.spec .label-note.rest line { stroke: #c4c9d4; stroke-width: 1.5; stroke-dasharray: 2 3; opacity: 0.75; }
+/* set by hand: cyan = made a note, red = made 'not a note'; thicker than the labeller's */
+.spec .label-note.hand.note line { stroke: #6ff3ff; stroke-width: 3.5; }
+.spec .label-note.hand.rest line { stroke: #ff5d73; stroke-width: 3; stroke-dasharray: 6 3; opacity: 1; }
+.spec .label-note.sel line { stroke-width: 5; filter: drop-shadow(0 0 2px #fff); }
+.spec .label-note.rest.sel line { opacity: 1; }
+.spec g.label-note line.hit, .spec g.label-note.sel line.hit { stroke: transparent; stroke-width: 18; stroke-dasharray: none; pointer-events: stroke; filter: none; }
+.spec .label-note.pickable { cursor: pointer; }
+.spec.picking, .spec.picking * { cursor: copy; }
+.spec .spec-highlight { fill: rgba(255, 255, 255, 0.1); pointer-events: none; }
+.spec .spec-mark { cursor: pointer; opacity: 0.9; }
 .label-note-text { color: #4be08a; }
 .label-unsure-text { color: #ffb347; }
+.label-hand-text { color: #6ff3ff; }
+.label-handrest-text { color: #ff5d73; }
+
+.pluck-panel { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.tone-list { display: flex; flex-wrap: wrap; gap: 4px; }
+.tone-list.col { flex-direction: column; align-items: flex-start; margin-top: 4px; }
+.tone-chip { font-size: 12px; padding: 3px 7px; border-left-width: 3px; text-align: left; white-space: normal; }
+.tone-chip.state-note { border-left-color: #4be08a; }
+.tone-chip.state-unsure { border-left-color: #ffb347; }
+.tone-chip.state-rest { border-left-color: #8a919e; color: var(--muted); }
+.tone-chip.hand.state-note { border-left-color: #6ff3ff; }
+.tone-chip.hand.state-rest { border-left-color: #ff5d73; }
+.tone-chip.sel { border-color: var(--accent); background: #24344a; color: var(--text); }
+.tone-card { background: var(--panel2); border: 1px solid var(--border); border-left: 4px solid #4be08a; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.tone-card.state-unsure { border-left-color: #ffb347; }
+.tone-card.state-rest { border-left-color: #8a919e; }
+.tone-card.hand.state-note { border-left-color: #6ff3ff; }
+.tone-card.hand.state-rest { border-left-color: #ff5d73; }
+
+/* pluck status of a take (Takes page): marks on the spectrogram, the overview strip, tags */
+.st-cuttable { --st: #4cc38a; --st-bg: #1f4a37; }
+.st-added { --st: #5aa9ff; --st-bg: #1f3550; }
+.st-overlaps { --st: #e5b44a; --st-bg: #4a3d1f; }
+.st-unsure { --st: #ffb347; --st-bg: #4a341f; }
+.st-weak { --st: #c58bff; --st-bg: #3a2a4a; }
+.st-edge { --st: #8a919e; --st-bg: #2e333d; }
+.spec .spec-mark { fill: var(--st, #8a919e); }
+.st-tag { background: var(--st-bg, var(--panel2)); }
+.overview { position: relative; height: 30px; background: #000; border-radius: 6px; overflow: hidden; cursor: pointer; touch-action: manipulation; }
+.overview .ov-pluck { background: var(--st, #8a919e); position: absolute; top: 4px; bottom: 4px; width: 3px; margin-left: -1px; border-radius: 1px; }
+.overview .ov-pluck.sel { top: 0; bottom: 0; width: 5px; outline: 1px solid white; }
+.overview .ov-window { position: absolute; top: 0; bottom: 0; border: 2px solid var(--accent); border-radius: 4px; background: rgba(90, 169, 255, 0.12); pointer-events: none; }
+.pluck-list { display: flex; flex-direction: column; gap: 4px; max-height: 480px; overflow-y: auto; }
+.pluck-row { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); }
+.pluck-row.sel { border-color: var(--accent); background: #1d2a3c; }
+.pluck-row .when { font-variant-numeric: tabular-nums; min-width: 64px; }
+.pluck-row .reason { flex-basis: 100%; }
+.pluck-row.hand-rest { border-style: dashed; border-color: #ff5d73; }
+.pluck-row button { padding: 3px 8px; font-size: 12px; }
+.st-tag { padding: 1px 7px; border-radius: 10px; font-size: 12px; white-space: nowrap; }
+.coverage { width: auto; min-width: 340px; }
+.coverage td, .coverage th { text-align: right; font-variant-numeric: tabular-nums; }
+.coverage td:first-child, .coverage th:first-child { text-align: left; }
+.coverage td.empty { background: #4a1f1f; color: #ffb3b0; }
+.coverage td.thin { background: #3a321c; }
+.coverage .plus { color: var(--ok); font-weight: 600; }
+.scroll-x { overflow-x: auto; max-width: 100%; }
+.meter { position: relative; height: 8px; background: var(--panel2); border-radius: 4px; overflow: hidden; min-width: 120px; }
+.meter > span { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); }
+.meter.full > span { background: var(--err); }
+.take-status { font-variant-numeric: tabular-nums; }
+a { color: var(--accent); }
 .spec .score { fill: none; stroke: #4cc38a; stroke-width: 1.5; opacity: 0.9; }
 .spec .score.kind-whistle { stroke: #5aa9ff; }
 .spec .score.kind-hum { stroke: #35e0d0; }
@@ -142,3 +205,9 @@ pre.log { max-height: 300px; overflow: auto; background: #000; padding: 8px; fon
 .paper-hint { position: absolute; left: 130px; top: 8px; color: #6b6f78; font-size: 13px; pointer-events: none; }
 details > summary { cursor: pointer; }
 code { font-family: ui-monospace, monospace; font-size: 12px; }
+.take-item { display: block; text-decoration: none; color: inherit; }
+.status-line { min-height: 1.5em; }
+.spec .spec-overlay { position: absolute; top: 26px; left: 50%; transform: translateX(-50%); max-width: calc(100% - 16px); padding: 3px 10px; border-radius: 12px; background: rgba(0, 0, 0, 0.75); color: var(--warn); font-size: 12px; pointer-events: none; text-align: center; }
+.pluck-row .row-tones { flex-basis: 100%; display: flex; flex-direction: column; gap: 4px; padding: 4px 0 2px 22px; }
+.pluck-row .row-tone { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+.spec .spec-overlay.error { color: #ffb3b0; border: 1px solid var(--err); }

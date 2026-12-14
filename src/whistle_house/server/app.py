@@ -14,7 +14,9 @@ import sys
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
+from typing import Literal
 
+import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -65,6 +67,38 @@ class AnalyzeBody(BaseModel):
     spec: PipelineSpec | None = None  # ...or an unsaved spec from the editor
 
 
+class AnalyzeRangeBody(AnalyzeBody):
+    # only this part of the recording (s; default = all of it), e.g. a window of a long
+    # take. The pipeline starts up to ANALYZE_WARMUP_S earlier so its filters and detector
+    # have settled; times stay those of the whole recording.
+    start: float | None = None
+    end: float | None = None
+
+
+ANALYZE_WARMUP_S = 2.0
+
+
+def _shift_event(e: dict, dt: float) -> dict:
+    return e | {
+        "start": e["start"] + dt,
+        "end": e["end"] + dt,
+        "contour": [[t + dt, *rest] for t, *rest in e["contour"]],
+    }
+
+
+def _shift_match(m: dict, dt: float) -> dict:
+    meta = dict(m.get("meta") or {})
+    if isinstance(meta.get("notes"), list):
+        meta["notes"] = [
+            n | {"start": n["start"] + dt, "end": n["end"] + dt} for n in meta["notes"]
+        ]
+    return m | {
+        "time": m["time"] + dt,
+        "events": [_shift_event(e, dt) for e in m["events"]],
+        "meta": meta,
+    }
+
+
 class FitBody(BaseModel):
     pipeline: str | None = None
     split_gap_s: float = Field(
@@ -84,6 +118,8 @@ class TrainBody(BaseModel):
     aux: list[str] = Field(default_factory=list)  # presence-only outputs to add: speech
     # classes besides the arch's (or the init checkpoint's) own: pluck
     add_classes: list[str] = Field(default_factory=list)
+    # synthesiser of the synthetic plucked notes (with the pluck class): v2 | v1
+    pluck_synth: Literal["v1", "v2"] = "v2"
     onsets: list[str] = Field(default_factory=list)  # classes with an onset output, or "all"
     external: list[str] = Field(default_factory=list)  # external dataset names
     init_from: str | None = None  # model name to fine-tune from
@@ -97,6 +133,17 @@ class TrainBody(BaseModel):
     width: int = 0
     quant: str = ""
     wandb_project: str | None = None  # log to this Weights & Biases project (wandb extra)
+
+
+class PluckEditBody(BaseModel):
+    verdict: Literal["note", "rest", "auto"]  # auto = drop the correction of this tone
+    onset: float  # s: where the tone starts (within 0.1 s)
+    hz: float  # its pitch (within 50 cents)
+
+
+class TakeCommitBody(BaseModel):
+    plucks: list[int] | None = None  # pluck indices; None = every cuttable one
+    notes: str = ""  # the new recordings' notes
 
 
 class NoiseProfileBody(BaseModel):
@@ -120,6 +167,9 @@ class AppState:
         )
         self.live = live
         self.training: dict[str, subprocess.Popen] = {}
+        from whistle_house.data.takes import TakeJobs
+
+        self.take_jobs = TakeJobs(workers=2)  # labels takes in the background
 
     def save_state(self) -> None:
         self.paths.state.write_text(json.dumps(self.state, indent=2))
@@ -153,6 +203,7 @@ def create_app(
         S.engine.stop()
         for p in S.training.values():
             p.terminate()
+        S.take_jobs.shutdown()
 
     app = FastAPI(title="whistle-house", lifespan=lifespan)
     app.state.S = S
@@ -327,27 +378,137 @@ def create_app(
         except ImportError as e:
             raise HTTPException(501, f"needs the ml extra (librosa): {e}") from e
 
+    def _pluck_rec(rec_id: str) -> Recording:
+        """The recording, if it is one the plucked-note labeller works on with corrections."""
+        from whistle_house.data import pluck_labels as pl
+
+        try:
+            rec = S.recordings.get(rec_id)
+        except FileNotFoundError as e:
+            raise HTTPException(404, f"recording {rec_id} not found") from e
+        if rec.label not in pl.PLUCK_LABELS:
+            raise HTTPException(400, f"not a recording of plucked notes ({rec.label})")
+        if pl.is_take(rec) and pl.missing_labels(S.recordings, S.paths.label_cache, [rec_id]):
+            raise HTTPException(409, "the take is not labelled yet: GET its /take first")
+        return rec
+
+    def _pluck_payload(rec_id: str) -> dict:
+        from whistle_house.data import pluck_labels as pl
+        from whistle_house.data.takes import edits_json
+
+        rec = S.recordings.get(rec_id)
+        res = pl.label_recordings(S.recordings, S.paths.label_cache, [rec_id], workers=2)
+        decay = res.decay.get(rec.label)
+        return {
+            **res.clips[rec_id].to_json(),
+            "edits": edits_json(rec, res.edits.get(rec_id, [])),
+            "decay": None if decay is None else {"c": decay[0], "a": decay[1]},
+            "decay_notes": res.decay_notes.get(rec.label, 0),
+            "decay_min_notes": pl.PluckLabelConfig().decay_min_notes,
+        }
+
     @app.get("/api/recordings/{rec_id}/pluck-notes")
     async def pluck_notes(rec_id: str):
-        """Notes of a clip of plucked notes (offline labeller, cached per clip): `notes`,
-        `unsure` (a second note or a tone ringing along) and `rest` (what is no note, with
-        why). `decay` is the usual decay of this label's notes, when there are enough."""
+        """Notes of a clip of plucked notes (offline labeller, cached per clip, with the
+        recording's hand corrections): `notes`, `unsure` (a second note or a tone ringing
+        along) and `rest` (what is no note, with why); `by_hand` on a tone set by a
+        correction; `edits` = the corrections and what each did. `decay` is the usual decay
+        of this label's notes, when there are enough."""
+        from whistle_house.data import pluck_labels as pl
+
         if not S.recordings.audio_path(rec_id).exists():
             raise HTTPException(404, f"recording {rec_id} not found")
+        rec = S.recordings.get(rec_id)
+        if pl.is_take(rec) and pl.missing_labels(S.recordings, S.paths.label_cache, [rec_id]):
+            raise HTTPException(409, "the take is not labelled yet: GET its /take first")
+        return await asyncio.to_thread(_pluck_payload, rec_id)
+
+    @app.post("/api/recordings/{rec_id}/pluck-edits")
+    async def pluck_edit(rec_id: str, body: PluckEditBody):
+        """Correct the labels by hand: the tone at (onset, hz) is a note / is not / back to
+        what the labeller says (`auto`). Replaces an earlier correction of the same tone.
+        Returns what GET pluck-notes returns."""
         from whistle_house.data import pluck_labels as pl
 
         def work() -> dict:
-            label = S.recordings.get(rec_id).label
-            res = pl.label_recordings(S.recordings, S.paths.label_cache, [rec_id], workers=2)
-            decay = res.decay.get(label)
-            return {
-                **res.clips[rec_id].to_json(),
-                "decay": None if decay is None else {"c": decay[0], "a": decay[1]},
-                "decay_notes": res.decay_notes.get(label, 0),
-                "decay_min_notes": pl.PluckLabelConfig().decay_min_notes,
-            }
+            _pluck_rec(rec_id)
+            pl.edit_recording(
+                S.recordings,
+                S.paths.label_cache,
+                rec_id,
+                body.verdict,
+                body.onset,
+                body.hz,
+                workers=2,
+            )
+            return _pluck_payload(rec_id)
+
+        try:
+            return await asyncio.to_thread(work)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
+
+    @app.delete("/api/recordings/{rec_id}/pluck-edits")
+    async def clear_pluck_edits(rec_id: str):
+        """Drop every correction of this recording: the hand ones and those kept from the
+        take it was cut from (`by: "take"`), so the labeller's labels and today's decay cue
+        decide again."""
+
+        def work() -> dict:
+            _pluck_rec(rec_id)
+            S.recordings.set_pluck_edits(rec_id, [])
+            return _pluck_payload(rec_id)
 
         return await asyncio.to_thread(work)
+
+    @app.get("/api/recordings/{rec_id}/take")
+    async def take(rec_id: str):
+        """A take (tag `take`, label kalimba / pluck) as plucks to cut into clips. While it
+        is being labelled (minutes on the Pi): {"state": "working", "seconds"}; poll."""
+        from whistle_house.data.takes import NotATake
+
+        if not S.recordings.audio_path(rec_id).exists():
+            raise HTTPException(404, f"recording {rec_id} not found")
+        try:
+            return await asyncio.to_thread(
+                S.take_jobs.view, S.recordings, S.paths.label_cache, rec_id
+            )
+        except NotATake as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.post("/api/recordings/{rec_id}/take/commit")
+    async def take_commit(rec_id: str, body: TakeCommitBody):
+        """Cut plucks of a take into new recordings (see data/takes.py)."""
+        from whistle_house.data import takes
+
+        if not S.recordings.audio_path(rec_id).exists():
+            raise HTTPException(404, f"recording {rec_id} not found")
+        try:
+            return await asyncio.to_thread(
+                takes.commit,
+                S.recordings,
+                S.paths.label_cache,
+                rec_id,
+                body.plucks,
+                body.notes,
+                workers=2,
+            )
+        except takes.NotATake as e:
+            raise HTTPException(400, str(e)) from e
+        except takes.NotReady as e:
+            raise HTTPException(409, f"{e}: GET its /take first") from e
+
+    @app.get("/api/pluck-coverage")
+    async def pluck_coverage(label: str = "kalimba"):
+        """Single-note clips of a label by pitch (clusters from the data) and loudness."""
+        from whistle_house.data import pluck_labels as pl
+        from whistle_house.data import takes
+
+        if label not in pl.PLUCK_LABELS:
+            raise HTTPException(400, f"label must be one of {', '.join(pl.PLUCK_LABELS)}")
+        return await asyncio.to_thread(
+            takes.coverage, S.recordings, S.paths.label_cache, label, workers=2
+        )
 
     @app.patch("/api/recordings/{rec_id}")
     def update_recording(rec_id: str, upd: RecordingUpdate) -> Recording:
@@ -413,31 +574,76 @@ def create_app(
         audio, _ = S.recordings.load(rec_id, spec.sample_rate)
         return pipe, pipe.analyze(audio)
 
+    def _analyze_range(
+        spec: PipelineSpec, rec_id: str, start: float | None = None, end: float | None = None
+    ):
+        """`_analyze`, or for [start, end) s of the recording: that part (from up to
+        ANALYZE_WARMUP_S earlier, on a hop boundary so the frames are the whole clip's)
+        goes through the pipeline. Returns (pipe, result, offset of the audio that went in);
+        the caller drops what is before `start`."""
+        if start is None and end is None:
+            return (*_analyze(spec, rec_id), 0.0)
+        pipe = Pipeline(spec, tunes=S.tunes, data_dir=S.paths.root)
+        audio, _ = S.recordings.load(rec_id, spec.sample_rate)
+        sr = spec.sample_rate
+        hop = getattr(getattr(pipe.frontend.transform, "stft", None), "hop", 1)
+        a = round(max(0.0, (start or 0.0) - ANALYZE_WARMUP_S) * sr) // hop * hop
+        b = len(audio) if end is None else max(a, round(end * sr))
+        return pipe, pipe.analyze(audio[a:b]), a / sr
+
     @app.post("/api/analyze")
-    async def analyze(body: AnalyzeBody):
+    async def analyze(body: AnalyzeRangeBody):
+        """Run a pipeline over a recording (or over `start`..`end` s of it)."""
         if not S.recordings.audio_path(body.recording_id).exists():
             raise HTTPException(404, f"recording {body.recording_id} not found")
         spec = body.spec or (S.pipelines.get(body.pipeline) if body.pipeline else S.active_spec())
         try:
-            pipe, res = await asyncio.to_thread(_analyze, spec, body.recording_id)
+            pipe, res, dt = await asyncio.to_thread(
+                _analyze_range, spec, body.recording_id, body.start, body.end
+            )
         except FileNotFoundError as e:
             raise HTTPException(404, str(e)) from e
         except Exception as e:
             raise HTTPException(400, f"{type(e).__name__}: {e}") from e
+        events = [e.to_json() for e in res.events]
+        matches = [m.to_json() for m in res.matches]
+        onsets = {k: list(v) for k, v in res.onsets.items()}
+        raw, filtered, scores = res.raw, res.filtered, res.scores
+        kind_scores = dict(res.kind_scores)
+        if body.start is not None or body.end is not None:
+            from whistle_house.types import FrameBlock
+
+            lo = body.start if body.start is not None else -np.inf
+
+            def crop(block: FrameBlock) -> tuple[FrameBlock, np.ndarray]:
+                keep = block.times + dt >= lo
+                return FrameBlock(block.values[keep], block.times[keep] + dt, block.axis), keep
+
+            raw, _ = crop(raw)
+            n_filt = filtered.n_frames
+            filtered, keep = crop(filtered)
+            if len(scores) == n_filt:
+                scores = scores[keep]
+            kind_scores = {k: v[keep] if len(v) == n_filt else v for k, v in kind_scores.items()}
+            events = [x for e in events if (x := _shift_event(e, dt))["end"] >= lo]
+            matches = [x for m in matches if (x := _shift_match(m, dt))["time"] >= lo]
+            onsets = {
+                k: [(t + dt, hz, p) for t, hz, p in v if t + dt >= lo] for k, v in onsets.items()
+            }
         return {
             "pipeline": spec,
             "raw_axis": pipe.frontend.transform.axis.to_json(),
             "axis": pipe.axis.to_json(),
-            "raw": encode_block(res.raw),
-            "filtered": encode_block(res.filtered),
-            "scores": res.scores.tolist(),
-            "kind_scores": {k: v.tolist() for k, v in res.kind_scores.items()},
+            "raw": encode_block(raw),
+            "filtered": encode_block(filtered),
+            "scores": scores.tolist(),
+            "kind_scores": {k: v.tolist() for k, v in kind_scores.items()},
             "onsets": {
                 k: [[round(t, 3), round(hz, 1), round(p, 2)] for t, hz, p in v]
-                for k, v in res.onsets.items()
+                for k, v in onsets.items()
             },
-            "events": [e.to_json() for e in res.events],
-            "matches": [m.to_json() for m in res.matches],
+            "events": events,
+            "matches": matches,
         }
 
     @app.post("/api/render")
@@ -709,6 +915,8 @@ def create_app(
             body.mix,
             "--augment",
             body.augment,
+            "--pluck-synth",
+            body.pluck_synth,
             "--keep",
             body.keep,
             "--workers",
@@ -781,6 +989,8 @@ def create_app(
             c["mix"],
             "--augment",
             c.get("augment", "v1"),
+            "--pluck-synth",
+            c.get("pluck_synth", "v1"),  # recorded before the option existed: v1
             "--keep",
             c.get("keep", "best"),
             "--workers",

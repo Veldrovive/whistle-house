@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, type ReactNode } from 'react'
 import type { EventJson, KindScores, Onsets } from '../api'
 
 // Inferno-ish colormap built from a few stops.
@@ -41,6 +41,26 @@ function hzToBin(hz: number, freqs: number[]): number {
   return freqs.length - 1
 }
 
+/** fractional bin index -> Hz (inverse of hzToBin). */
+function binToHz(b: number, freqs: number[]): number {
+  const i = Math.max(0, Math.min(freqs.length - 2, Math.floor(b)))
+  return freqs[i] + (b - i) * (freqs[i + 1] - freqs[i])
+}
+
+/** A reference note drawn over the spectrogram (the plucked-note labeller). `state`: note
+ *  (solid), unsure (dashed), rest (a tone not taken for a note: faint dotted); `hand`: set
+ *  by a hand correction (drawn thicker, with a ring at the onset); `selected`: highlighted. */
+export type SpecLabel = {
+  onset: number
+  end: number
+  hz: number
+  unsure?: boolean
+  state?: 'note' | 'unsure' | 'rest'
+  hand?: boolean
+  selected?: boolean
+  title?: string
+}
+
 export type SpectrogramProps = {
   values: Float32Array // row-major (nFrames x nBins)
   nFrames: number
@@ -55,7 +75,19 @@ export type SpectrogramProps = {
   pitch?: [number, number][]
   /** reference notes (the plucked-note labeller): a bar from onset to end at the pitch,
    *  with a tick at the onset; `unsure` ones are drawn dashed in another colour */
-  labels?: { onset: number; end: number; hz: number; unsure?: boolean }[]
+  labels?: SpecLabel[]
+  /** click / tap on a drawn label (index into `labels`); the click then does not seek */
+  onLabel?: (index: number) => void
+  /** pick mode: a click reports (time, Hz) here instead of seeking */
+  onPick?: (t: number, hz: number) => void
+  /** coloured marks along the top (e.g. the plucks of a take); click calls onMark */
+  marks?: { start: number; end: number; cls: string; title?: string }[]
+  onMark?: (index: number) => void
+  /** a shaded time span (e.g. the selected pluck's clip) */
+  highlight?: { start: number; end: number } | null
+  /** a line of text over the top of the spectrogram (no layout change), e.g. a mode hint */
+  overlay?: ReactNode
+  overlayError?: boolean
   scores?: number[]
   /** per-kind score traces (whistle, hum); drawn instead of `scores` when present */
   kindScores?: KindScores
@@ -127,12 +159,15 @@ export function Spectrogram(p: SpectrogramProps) {
 
   return (
     <div
-      className="spec"
+      className={`spec${p.onPick ? ' picking' : ''}`}
       style={{ height: h }}
       onClick={(ev) => {
-        if (!p.onSeek) return
         const r = (ev.currentTarget as HTMLDivElement).getBoundingClientRect()
-        p.onSeek(t0 + ((ev.clientX - r.left) / r.width) * span)
+        const t = t0 + ((ev.clientX - r.left) / r.width) * span
+        if (p.onPick) {
+          const fy = (ev.clientY - r.top) / r.height
+          p.onPick(t, binToHz((1 - fy) * (p.nBins - 1), p.freqs))
+        } else p.onSeek?.(t)
       }}
     >
       <canvas ref={canvas} />
@@ -161,14 +196,68 @@ export function Spectrogram(p: SpectrogramProps) {
             vectorEffect="non-scaling-stroke"
           />
         ))}
-        {p.labels
-          ?.filter((n) => n.hz >= p.freqs[0] && n.hz <= p.freqs[p.freqs.length - 1])
-          .map((n, i) => (
-            <g key={`l${i}`} className={`label-note${n.unsure ? ' unsure' : ''}`}>
+        {p.highlight && (
+          <rect
+            x={x(p.highlight.start)}
+            width={Math.max(1, x(p.highlight.end) - x(p.highlight.start))}
+            y={0}
+            height={1000}
+            className="spec-highlight"
+          />
+        )}
+        {p.labels?.map((n, i) => {
+          if (n.hz < p.freqs[0] || n.hz > p.freqs[p.freqs.length - 1] || n.end < t0 || n.onset > t1) return null
+          const state = n.state ?? (n.unsure ? 'unsure' : 'note')
+          const cls = `label-note ${state}${n.hand ? ' hand' : ''}${n.selected ? ' sel' : ''}${p.onLabel ? ' pickable' : ''}`
+          return (
+            <g
+              key={`l${i}`}
+              className={cls}
+              onClick={
+                p.onLabel && !p.onPick
+                  ? (ev) => {
+                      ev.stopPropagation()
+                      p.onLabel!(i)
+                    }
+                  : undefined
+              }
+            >
+              {n.title && <title>{n.title}</title>}
               <line x1={x(n.onset)} x2={x(n.end)} y1={y(n.hz)} y2={y(n.hz)} vectorEffect="non-scaling-stroke" />
               <line x1={x(n.onset)} x2={x(n.onset)} y1={y(n.hz) - 22} y2={y(n.hz) + 22} vectorEffect="non-scaling-stroke" />
+              {p.onLabel && (
+                <line
+                  className="hit"
+                  x1={x(n.onset)}
+                  x2={Math.max(x(n.end), x(n.onset) + 8)}
+                  y1={y(n.hz)}
+                  y2={y(n.hz)}
+                  vectorEffect="non-scaling-stroke"
+                />
+              )}
             </g>
-          ))}
+          )
+        })}
+        {p.marks?.map((m, i) => (
+          <rect
+            key={`m${i}`}
+            x={x(m.start)}
+            width={Math.max(4, x(m.end) - x(m.start))}
+            y={0}
+            height={22}
+            className={`spec-mark ${m.cls}`}
+            onClick={
+              p.onMark
+                ? (ev) => {
+                    ev.stopPropagation()
+                    p.onMark!(i)
+                  }
+                : undefined
+            }
+          >
+            {m.title && <title>{m.title}</title>}
+          </rect>
+        ))}
         {Object.entries(p.onsets ?? {}).flatMap(([kind, marks]) =>
           marks
             .filter(([t, hz]) => t >= t0 && t <= t1 && hz >= p.freqs[0] && hz <= p.freqs[p.freqs.length - 1])
@@ -198,6 +287,7 @@ export function Spectrogram(p: SpectrogramProps) {
           <line x1={x(p.playhead)} x2={x(p.playhead)} y1={0} y2={1000} className="playhead" vectorEffect="non-scaling-stroke" />
         )}
       </svg>
+      {p.overlay && <div className={`spec-overlay${p.overlayError ? ' error' : ''}`}>{p.overlay}</div>}
       <div className="ticks">
         {ticks.map((f) => (
           <span key={f} style={{ top: `${y(f) / 10}%` }}>

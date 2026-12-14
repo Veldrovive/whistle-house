@@ -56,6 +56,7 @@ from whistle_house.audio.io import resample, to_mono_float
 from whistle_house.data.augment import (
     AUDIO_EXTS,
     active_level_db,
+    draw_pluck_voice,
     envelope_clip,
     fit_length,
     mix_at_snr,
@@ -86,6 +87,7 @@ from whistle_house.types import WhistleEvent
 log = logging.getLogger(__name__)
 
 LABEL_RATE = 100  # Hz, resolution of cached f0 tracks
+PLUCK_SYNTHS = ("v1", "v2")  # GeneratorConfig.pluck_synth
 
 
 def _mp_context():
@@ -144,6 +146,14 @@ class GeneratorConfig:
     p_pluck_shift: float = 0.0
     pluck_shift_semitones: tuple[float, float] = (-7.0, 7.0)
     p_pluck_ring: float = 0.5  # synthetic notes: quieter tones that ring along with a pluck
+    # The synthesiser of the synthetic notes (PLUCK_SYNTHS). "v1": augment.synth_pluck as of
+    # 2026-12-04 (for repeating old runs). "v2" (2026-12-14): one augment.PluckVoice per
+    # example (slower attacks; a louder, longer, brighter thump that shrinks less than the
+    # note on soft plucks; a stronger, longer tine overtone decaying by its own frequency;
+    # weak partials at 7-10x; weaker harmonics), ring-along tones -50..-12 dB that can die
+    # as slowly as a plucked note and start 0-25 ms after the pluck, and no chord with a
+    # note on another chord note's tine overtone. Only pluck examples change.
+    pluck_synth: str = "v2"
     # Relative weights when picking an interferer group (missing groups are skipped).
     interferer_weights: dict[str, float] = field(
         default_factory=lambda: {
@@ -252,6 +262,8 @@ class GeneratorConfig:
         self.pluck_chord = tuple(self.pluck_chord)
         self.pluck_gap_s = tuple(self.pluck_gap_s)  # type: ignore[assignment]
         self.pluck_shift_semitones = tuple(self.pluck_shift_semitones)  # type: ignore[assignment]
+        if self.pluck_synth not in PLUCK_SYNTHS:
+            raise ValueError(f"pluck_synth must be one of {PLUCK_SYNTHS}, got {self.pluck_synth!r}")
         if set(self.aux) - set(AUX_CLASSES) or len(set(self.aux)) != len(self.aux):
             raise ValueError(f"aux must be chosen from {AUX_CLASSES}, got {self.aux}")
         if self.level_dbfs is not None:
@@ -632,12 +644,19 @@ class LabelCache:
 def _mic_plucks(
     store: RecordingStore, splits: tuple[str, ...], cache_dir: Path, workers: int
 ) -> list[PluckClip]:
-    """The single-note clips among the plucked-note recordings of these splits. Clips with
-    several notes (chords, melodies) are not training material: which of their quieter tones
-    are notes is not certain (pluck_labels). They are for testing."""
-    from whistle_house.data.pluck_labels import PLUCK_LABELS, label_recordings
+    """The single-note clips among the plucked-note recordings of these splits, with their
+    hand corrections. Clips with several notes (chords, melodies) are not training material:
+    which of their quieter tones are notes is not certain (pluck_labels). They are for
+    testing. Takes (many plucks in a row) never are: the clips cut from them are. Every tone
+    of the clip that is neither the note nor a part of it (an overtone, a harmonic) is left
+    out of the loss, a tone set "not a note" by hand among them."""
+    from whistle_house.data.pluck_labels import PLUCK_LABELS, is_take, label_recordings
 
-    ids = [r.id for r in store.list() if r.label in PLUCK_LABELS and r.split in splits]
+    ids = [
+        r.id
+        for r in store.list()
+        if r.label in PLUCK_LABELS and r.split in splits and not is_take(r)
+    ]
     if not ids:
         return []
     clips = label_recordings(store, cache_dir, ids, workers=workers).clips
@@ -1037,13 +1056,15 @@ class ExampleGenerator:
 
         ``mic``: the single-note mic clips, all played at one speed (another instrument,
         still in tune with itself). Else an invented instrument: 5-12 pitches on no scale,
-        its own decay against pitch, tines or strings. A note plucked again while it rings
-        is stopped first, as the finger does."""
+        its own decay against pitch, tines or strings, and with ``pluck_synth`` "v2" its own
+        voice (augment.PluckVoice: attack, thump, overtone). A note plucked again while it
+        rings is stopped first, as the finger does."""
         c, sr = self.cfg, self.sr
         freqs = self.frontend.axis.freqs
         lo_hz, hi_hz = float(freqs[0]) * 1.05, float(freqs[-1]) / 1.05
         st = lambda a, b: 12 * np.log2(a / b)
 
+        voice, family = None, ""  # the synthesiser's (v2), for invented instruments
         if mic:
             clips = self.sources.mic_plucks
             shift = 1.0
@@ -1053,7 +1074,7 @@ class ExampleGenerator:
                 shift = 2 ** (rng.uniform(lo, hi) / 12) if lo < hi else 1.0
             pool = [p.hz * shift for p in clips]
 
-            def make(i: int):
+            def make(i: int, gain: float):
                 clip = clips[i]
                 audio = self._clips.get(clip.path)
                 a = max(0, int((clip.onset - 0.05) * sr))
@@ -1084,32 +1105,60 @@ class ExampleGenerator:
                 np.clip(scale * hz**power * np.exp(rng.normal(0, 0.15)), 4.0, 160.0)
             )
 
-            def make(i: int):
+            # v2: one player on one instrument (augment.PluckVoice), drawn after everything v1
+            # draws so that v1 examples stay what they were
+            voice = draw_pluck_voice(rng) if c.pluck_synth == "v2" else None
+
+            def make(i: int, gain: float):
                 rate = rate_of(pool[i])
-                seg = synth_pluck(sr, rng, pool[i], rate, family).audio.astype(np.float64)
+                if voice is None:
+                    note = synth_pluck(sr, rng, pool[i], rate, family)
+                else:  # soft_db: how much softer than the example's loudest this note is played
+                    soft = -20 * np.log10(max(gain, 1e-6))
+                    note = synth_pluck(sr, rng, pool[i], rate, family, voice=voice, soft_db=soft)
+                seg = note.audio.astype(np.float64)
                 tt, ign = np.arange(len(seg)) / sr, []
                 if len(pool) > 1 and rng.random() < c.p_pluck_ring:
                     for j in rng.choice(len(pool), min(len(pool), int(rng.integers(1, 4))), False):
                         if j == i:
                             continue
-                        dies = rate_of(pool[j]) * rng.uniform(1.2, 2.9)
-                        amp = 10 ** (rng.uniform(-40, -12) / 20) * np.clip(tt / 0.003, 0, 1)
-                        seg += amp * 10 ** (-dies * tt / 20) * np.sin(2 * np.pi * pool[j] * tt)
-                        ign.append((pool[j], -0.05, min(len(seg) / sr, 40.0 / dies)))
+                        if voice is None:
+                            dies = rate_of(pool[j]) * rng.uniform(1.2, 2.9)
+                            amp = 10 ** (rng.uniform(-40, -12) / 20) * np.clip(tt / 0.003, 0, 1)
+                            seg += amp * 10 ** (-dies * tt / 20) * np.sin(2 * np.pi * pool[j] * tt)
+                            ign.append((pool[j], -0.05, min(len(seg) / sr, 40.0 / dies)))
+                            continue
+                        # v2 (measured: -48..-12 dB, 0.5-2.6x the decay of a plucked note of
+                        # that pitch, at their loudest 5-25 ms after the pluck): some die as
+                        # slowly as a pluck, which is what makes them hard to tell from one.
+                        # Faded out at the note's end, which may come before they have died.
+                        dies = rate_of(pool[j]) * rng.uniform(0.5, 2.9)
+                        late = rng.uniform(0.0, 0.025)
+                        tau = voice.rise_s / 2.2
+                        on = np.clip(tt - late, 0, None)
+                        env = 10 ** (rng.uniform(-50, -12) / 20) * (1 - np.exp(-on / tau))
+                        env *= 10 ** (-dies * on / 20) * np.clip(
+                            (len(seg) - 1 - tt * sr) / (0.02 * sr), 0, 1
+                        )
+                        seg += env * np.sin(2 * np.pi * pool[j] * on + rng.uniform(0, 2 * np.pi))
+                        ign.append((pool[j], late - 0.05, min(len(seg) / sr, late + 40.0 / dies)))
                 return seg, 0.0, rate, min(len(seg) / sr, 40.0 / rate), ign
 
         placed: list[dict] = []  # seg, start (sample), onset, sounding, end, hz
         ignore: list[tuple[float, float, float]] = []
 
         def place(i: int, t0: float, gain: float) -> None:
-            seg, pre, rate, length, ign = make(i)
+            seg, pre, rate, length, ign = make(i, gain)
             hz = pool[i]
             for nt in placed:  # this note is still ringing: it is stopped, then plucked
                 if nt["end"] > t0 and abs(st(nt["hz"], hz)) < 0.3:
                     k = np.arange(len(nt["seg"])) + nt["start"] - int(t0 * sr)
                     nt["seg"] = nt["seg"] * np.clip(1 - k / (0.015 * sr), 0, 1)
                     nt["end"], nt["sounding"] = t0, min(nt["sounding"], t0)
-            seg = seg * gain / max(float(np.abs(seg).max()), 1e-9)
+            if voice is None:
+                seg = seg * gain / max(float(np.abs(seg).max()), 1e-9)
+            else:  # v2: the fundamental at `gain` (its peak may be a loud thump or overtone)
+                seg = seg * gain
             sounding = t0 + float(np.clip(c.pluck_sustain_db / max(rate, 1e-3), 0.15, length))
             placed.append(
                 {
@@ -1123,6 +1172,14 @@ class ExampleGenerator:
             )
             ignore.extend((h, t0 + a, t0 + b) for h, a, b in ign)
 
+        # v2 tines: a chord holds no note within 80 cents of another one's overtone (either
+        # way), or the same tone would be a note in one example and an overtone in the next
+        ratio = voice.overtone_ratio if voice is not None and family == "tine" else 0.0
+
+        def on_overtone(i: int, j: int) -> bool:
+            a, b = pool[i], pool[j]
+            return min(abs(st(a, b * ratio)), abs(st(b, a * ratio))) < 0.8
+
         t = rng.uniform(0.1, 1.2)
         while t < n / sr - 0.2:
             size = 1 + int(rng.choice(len(c.pluck_chord), p=c.pluck_chord))
@@ -1134,7 +1191,9 @@ class ExampleGenerator:
                     if k == 0 and ringing and rng.random() < c.p_pluck_again:
                         target = ringing[int(rng.integers(len(ringing)))]
                         i = int(np.argmin([abs(st(h, target)) for h in pool]))
-                    if all(abs(st(pool[i], pool[j])) >= 1.5 for j in chosen):
+                    if all(abs(st(pool[i], pool[j])) >= 1.5 for j in chosen) and not (
+                        ratio and any(on_overtone(i, j) for j in chosen)
+                    ):
                         chosen.append(i)
                         break
             gain = 10 ** (rng.uniform(-12, 0) / 20)

@@ -5,8 +5,11 @@ manufactured: every training example is (clean whistle or nothing) + (random int
 random SNR) + (random gain/EQ/reverb). Interferer sources are gathered in
 ``data/training.py`` (mic negatives, external datasets, ``data/noise/``); this module provides
 the signal-level primitives and synthetic audio: whistles, hums (``synth_hum``: held harmonic
-stacks with a steep roll-off), and voiced "pseudo-speech" (harmonic stacks + moving formants),
-which reproduces the property of speech that fooled v1: strong, gliding harmonic peaks.
+stacks with a steep roll-off), voiced "pseudo-speech" (harmonic stacks + moving formants),
+which reproduces the property of speech that fooled v1: strong, gliding harmonic peaks, and
+plucked notes (``synth_pluck``: tines and strings; with a ``PluckVoice`` drawn per example, the
+2026-12-14 version with slower attacks, a louder and brighter thump and a stronger, longer
+tine overtone).
 
 All functions take a ``np.random.Generator`` so data generation is reproducible.
 """
@@ -525,6 +528,67 @@ class SynthPluck:
     rate: float  # dB per second the fundamental dies at
 
 
+@dataclass
+class PluckVoice:
+    """The character of one invented instrument and of the way it is played: drawn once per
+    training example (``draw_pluck_voice``) and shared by its notes, so they sound like one
+    instrument. The ranges are deliberately wider than the one kalimba they were measured
+    on (notebook/scripts/2026-12-14-synth-pluck/measure/RESULTS.md and probe/RESULTS.md):
+    the detector has to work on kalimbas it has never heard."""
+
+    # time for a partial to come within 1 dB of its decay envelope (x U(0.7, 1.4) per
+    # note), rising as (1 - exp(-t / tau))^2, so it is half-way (-6 dB) at about half that
+    # time as on the real kalimba: the fundamental and harmonics (real: -6 / -1 dB ~7 / 14
+    # ms after the pluck; v1 1-6 ms, linear) ...
+    rise_s: float
+    # ... and the tine overtone and the other inharmonic partials (real ~8 / 16 ms; v1 ~3 ms)
+    overtone_rise_s: float
+    # thump peak against the fundamental's amplitude for the example's loudest pluck (dB),
+    # and how many dB it falls per dB the note is played softer (real 0.36-0.55)
+    thump_db: float
+    thump_slope: float
+    thump_tau_s: float  # its decay time constant after a 0.5-10 ms attack (drawn per note)
+    # its spectrum: a band around thump_hz, thump_octaves wide, over a broad part
+    # thump_flat_db under it that is flat up to thump_corner_hz and falls 6 dB an octave
+    # above (a dull thud to a bright click; the real click reaches 8 kHz)
+    thump_hz: float
+    thump_octaves: float
+    thump_flat_db: float
+    thump_corner_hz: float
+    # tines: the overtone (ratio; level at the start re the fundamental, dB, before a per-note
+    # spread; decay in dB/s per kHz of its own frequency, which also sets the decay of the
+    # other inharmonic partials), the high partial near 17.5x (0 = none) and the weak
+    # harmonics 2x / 3x
+    overtone_ratio: float
+    overtone_db: float
+    overtone_decay: float
+    high_ratio: float
+    harmonics: bool
+
+
+def draw_pluck_voice(rng: np.random.Generator) -> PluckVoice:
+    """A new instrument and player for ``synth_pluck`` (see ``PluckVoice``)."""
+    return PluckVoice(
+        rise_s=_log_uniform(rng, 0.002, 0.040),
+        # log-triangular 2-80 ms, mode 25 ms (median ~17 ms; real ~16 ms)
+        overtone_rise_s=float(np.exp(rng.triangular(np.log(0.002), np.log(0.025), np.log(0.08)))),
+        # -32..+12 dB, mode +6 (median about -3 dB; it was U(-32, 4), median -14, which put
+        # this kalimba's thump at the 86th-94th percentile of what v2 drew)
+        thump_db=float(rng.triangular(-32, 6, 12)),
+        thump_slope=float(rng.triangular(0.1, 0.4, 1.0)),  # median ~0.5
+        thump_tau_s=_log_uniform(rng, 0.003, 0.030),
+        thump_hz=_log_uniform(rng, 150.0, 4000.0),
+        thump_octaves=float(rng.uniform(1.0, 3.0)),
+        thump_flat_db=float(rng.uniform(0.0, 30.0)),
+        thump_corner_hz=_log_uniform(rng, 300.0, 8000.0),
+        overtone_ratio=float(rng.uniform(5.3, 6.9)),
+        overtone_db=float(rng.triangular(-20, 0, 10)),
+        overtone_decay=_log_uniform(rng, 30.0, 150.0),
+        high_ratio=float(rng.uniform(16.5, 18.5)) if rng.random() < 0.5 else 0.0,
+        harmonics=bool(rng.random() < 0.7),
+    )
+
+
 def synth_pluck(
     sr: int,
     rng: np.random.Generator,
@@ -532,6 +596,8 @@ def synth_pluck(
     rate: float,
     family: str = "tine",
     max_s: float = 4.0,
+    voice: PluckVoice | None = None,
+    soft_db: float = 0.0,
 ) -> SynthPluck:
     """One plucked or struck note that rings: partials that start together and die away.
 
@@ -543,9 +609,35 @@ def synth_pluck(
       * ``string`` (pizzicato, a guitar): harmonics n = 1, 2, ... of amplitude
         sin(n pi beta) / n^p for a pluck at beta of the string's length, dying faster the
         higher they are, slightly sharp of n * hz (stiffness).
-    Both get the thump of the pluck: a short burst of low-passed noise. The fundamental has
-    amplitude 1 at the start and dies at ``rate`` dB/s; the note is cut where it is 60 dB
-    down (at most ``max_s``). The label is the fundamental whatever is louder."""
+    Both get the thump of the pluck. The fundamental's decay envelope starts at 1 and dies at
+    ``rate`` dB/s; the note is cut where it is 60 dB down (at most ``max_s``). Sample 0 is
+    the pluck. The label is the fundamental whatever is louder.
+
+    ``voice=None`` is the synthesiser of 2026-12-04 ("v1", kept bit for bit for repeating
+    old runs; ``soft_db`` is ignored): partials at full level after a 1-6 ms ramp; overtone
+    -20..+6 dB dying at 60-250 dB/s whatever its frequency; high partial -40..-15 dB;
+    harmonics -45..-14 dB dying 1-2x the fundamental's rate; a thump of low-passed noise
+    -35..-8 dB, gone in 5-25 ms.
+
+    With a ``voice`` ("v2", from measuring 92 real kalimba notes against v1 and probing the
+    trained models with them, notebook/scripts/2026-12-14-synth-pluck/): the partials rise
+    as (1 - exp(-t / tau))^2 (half-way at 0.43 of the time to -1 dB, as real notes are),
+    the fundamental and harmonics to -1 dB within the voice's ``rise_s``, the inharmonic
+    ones within its ``overtone_rise_s`` (a faster overtone attack gave more overtone events
+    on real notes' stand-ins). The thump's level is
+    ``thump_db + (1 - thump_slope) * soft_db`` (at most +18 dB), where ``soft_db`` >= 0 is
+    how much softer than the example's loudest pluck this note is played: on real notes the
+    click hardly shrinks on soft plucks, and it is louder, longer and brighter than v1's;
+    it rises over 0.5-10 ms (log-uniform per note) and its spectrum is the voice's band
+    over a broad part up to the voice's corner (``thump_gain``). Values recentred on
+    2026-12-14 ("thump and rise recentred", probe/RESULTS.md) so that this kalimba's
+    attack measures sit around the middle of what v2 draws. Tines: the overtone at the voice's ratio (+-1% per
+    note), its level the voice's + N(0, 4) dB (-25..+12), its decay the voice's dB/s per kHz
+    times its frequency (real: ~60 dB/s/kHz on every tine); the high partial (half of the
+    voices) at -40..-5 dB; on half of the notes one or two weak partials at 7-10x (real:
+    7.5x, 8.5x) at -35..-10 dB, all three decaying by the overtone's law; harmonics (70% of
+    voices) weaker and shorter-lived than in v1: -60..-14 dB, 1-4x the fundamental's rate.
+    Strings keep their partials and get the rise and the thump."""
     rate = max(float(rate), 1.0)
     n = int(min(max_s, 60.0 / rate + 0.05) * sr)
     t = np.arange(n) / sr
@@ -556,6 +648,8 @@ def synth_pluck(
             return np.zeros(n)
         return amp * 10 ** (-r * t / 20) * np.sin(2 * np.pi * f * t + rng.uniform(0, 2 * np.pi))
 
+    if voice is not None:
+        return _synth_pluck_v2(sr, rng, hz, rate, family, n, voice, soft_db)
     x = partial(hz, 1.0, rate)
     if family == "tine":
         x += partial(
@@ -585,4 +679,100 @@ def synth_pluck(
         -t / rng.uniform(0.005, 0.025)
     )
     x += 10 ** (rng.uniform(-35, -8) / 20) * thump / max(float(np.abs(thump).max()), 1e-9)
+    return SynthPluck(x.astype(np.float32), float(hz), rate)
+
+
+# A rise (1 - exp(-t / tau))^2 is within 1 dB of its end after ln(1 / (1 - 10^(-1/40))) tau
+# (and half-way, -6 dB, after ln(1 / (1 - 10^(-6/40))) tau, 0.43 of that).
+_RISE_TO_1DB = float(np.log(1 / (1 - 10 ** (-1 / 40))))
+
+
+def _log_uniform(rng: np.random.Generator, lo: float, hi: float) -> float:
+    return float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
+
+
+def thump_gain(sr: int, n: int, voice: PluckVoice) -> np.ndarray:
+    """Amplitude response of a voice's thump on ``np.fft.rfftfreq(n, 1 / sr)``: a band (a
+    bell curve over log frequency, ``thump_octaves`` wide where it is 6 dB down) around
+    ``thump_hz``, over a broad part ``thump_flat_db`` under it that is flat up to
+    ``thump_corner_hz`` and falls by 6 dB an octave above it. No DC."""
+    f = np.maximum(np.fft.rfftfreq(n, 1 / sr), 1.0)
+    octs = np.log2(f / voice.thump_hz)
+    band = 10 ** (-6.0 * (2 * octs / voice.thump_octaves) ** 2 / 20)
+    broad = 10 ** (-voice.thump_flat_db / 20) * np.minimum(1.0, voice.thump_corner_hz / f)
+    g = np.maximum(band, broad)
+    g[f < 20.0] = 0.0
+    return g
+
+
+def thump_level_db(voice: PluckVoice, soft_db: float) -> float:
+    """Peak of the thump against the fundamental's amplitude for a note played ``soft_db``
+    under the loudest: the click shrinks less than the note does. At most +18 dB."""
+    return float(min(voice.thump_db + (1 - voice.thump_slope) * max(soft_db, 0.0), 18.0))
+
+
+def _synth_pluck_v2(
+    sr: int,
+    rng: np.random.Generator,
+    hz: float,
+    rate: float,
+    family: str,
+    n: int,
+    voice: PluckVoice,
+    soft_db: float,
+) -> SynthPluck:
+    """``synth_pluck`` with a voice (see ``PluckVoice``)."""
+    t = np.arange(n) / sr
+    nyq = 0.45 * sr
+    rise = voice.rise_s * rng.uniform(0.7, 1.4) / _RISE_TO_1DB
+    ot_rise = voice.overtone_rise_s * rng.uniform(0.7, 1.4) / _RISE_TO_1DB
+    up, ot_up = (1 - np.exp(-t / rise)) ** 2, (1 - np.exp(-t / ot_rise)) ** 2
+
+    def partial(f: float, amp: float, r: float, env: np.ndarray) -> np.ndarray:
+        if f >= nyq:
+            return np.zeros(n)
+        ph = rng.uniform(0, 2 * np.pi)
+        return amp * env * 10 ** (-r * t / 20) * np.sin(2 * np.pi * f * t + ph)
+
+    def law(f: float) -> float:  # an inharmonic partial dies by its own frequency
+        r = voice.overtone_decay * f / 1000 * np.exp(rng.normal(0, 0.2))
+        return float(np.clip(r, 30.0, 800.0))
+
+    x = partial(hz, 1.0, rate, up)
+    if family == "tine":
+        f = hz * voice.overtone_ratio * rng.uniform(0.99, 1.01)
+        db = float(np.clip(voice.overtone_db + rng.normal(0, 4), -25, 12))
+        x += partial(f, 10 ** (db / 20), law(f), ot_up)
+        if voice.high_ratio:
+            f = hz * voice.high_ratio * rng.uniform(0.99, 1.01)
+            x += partial(f, 10 ** (rng.uniform(-40, -5) / 20), law(f), ot_up)
+        if rng.random() < 0.5:  # weak partials between the overtone and the high one
+            for _ in range(int(rng.integers(1, 3))):
+                f = hz * rng.uniform(7, 10)
+                x += partial(f, 10 ** (rng.uniform(-35, -10) / 20), law(f), ot_up)
+        if voice.harmonics:
+            for k in (2, 3):
+                amp = 10 ** (rng.uniform(-60, -14) / 20)
+                x += partial(k * hz, amp, rate * rng.uniform(1, 4), up)
+    elif family == "string":
+        beta, p = rng.uniform(0.08, 0.4), rng.uniform(1.0, 2.0)
+        stiff, damp = rng.uniform(0, 5e-4), rng.uniform(0.02, 0.2)
+        first = abs(np.sin(np.pi * beta))
+        for k in range(2, 13):
+            amp = abs(np.sin(k * np.pi * beta)) / k**p / first
+            f = k * hz * np.sqrt(1 + stiff * k * k)
+            x += partial(f, amp, rate * (1 + damp * k * k), up)
+    else:
+        raise ValueError(f"unknown family {family!r}")
+
+    # the thump: a short attack, then an exponential decay; noise through the voice's band
+    attack = _log_uniform(rng, 0.0005, 0.010)
+    m = min(n, int((attack + 10 * voice.thump_tau_s) * sr) + 1)
+    tm = t[:m]
+    spec = np.fft.rfft(rng.standard_normal(m)) * thump_gain(sr, m, voice)
+    noise = np.fft.irfft(spec, m)
+    env = np.where(tm < attack, tm / attack, np.exp(-(tm - attack) / voice.thump_tau_s))
+    thump = noise * env
+    level = 10 ** (thump_level_db(voice, soft_db) / 20)
+    x[:m] += level * thump / max(float(np.abs(thump).max()), 1e-9)
     return SynthPluck(x.astype(np.float32), float(hz), rate)

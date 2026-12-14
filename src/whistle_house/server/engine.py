@@ -2,7 +2,10 @@
 
 The mic can only be opened once, so the engine also owns data collection: it keeps a rolling
 buffer of recent audio (``capture``: "save the last N seconds") and can record between
-``start_recording``/``stop_recording``.
+``start_recording``/``stop_recording``. A recording is held in memory until it stops (about
+10.6 MB a minute at 44.1 kHz), so it stops growing at ``RECORD_MAX_S`` (10 minutes, enough
+for a take of plucked notes): the audio after that is not kept, ``status()`` says
+``recording_full`` and ``stop_recording`` saves the first ``RECORD_MAX_S``.
 
 Unattended runs (the systemd service on the Pi) need the mic to come back on its own, so a
 watchdog thread reopens it while the engine is meant to run (``start`` was called and ``stop``
@@ -64,6 +67,7 @@ class LiveEngine:
     STALL_S = 10.0  # no audio for this long while running = stalled mic
     RETRY_MIN_S = 5.0  # first reopen delay; doubles per failed attempt
     RETRY_MAX_S = 60.0
+    RECORD_MAX_S = 600.0  # a recording keeps at most this much audio (see module docstring)
 
     def __init__(
         self,
@@ -93,6 +97,8 @@ class LiveEngine:
         self._ring_len = 0
         self._recording: list[np.ndarray] | None = None
         self._recording_meta: dict = {}
+        self._recording_len = 0  # samples
+        self._recording_full = False
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
         self._pending: list[dict] = []
         self.on_match: Callable[[TuneMatch], None] | None = None
@@ -217,10 +223,12 @@ class LiveEngine:
             "sample_rate": self.spec.sample_rate if self.spec else None,
             "recording": self._recording is not None,
             "recording_seconds": (
-                sum(len(c) for c in self._recording) / self.spec.sample_rate
+                self._recording_len / self.spec.sample_rate
                 if self._recording is not None and self.spec
                 else 0.0
             ),
+            "recording_full": self._recording is not None and self._recording_full,
+            "recording_max_seconds": self.RECORD_MAX_S,
             "buffered_seconds": self._ring_len / self.spec.sample_rate if self.spec else 0.0,
         }
 
@@ -232,6 +240,8 @@ class LiveEngine:
         with self._lock:
             self._recording = []
             self._recording_meta = meta
+            self._recording_len = 0
+            self._recording_full = False
 
     def stop_recording(self) -> Recording | None:
         with self._lock:
@@ -305,7 +315,15 @@ class LiveEngine:
                     ):
                         self._ring_len -= len(self._ring.popleft())
                     if self._recording is not None:
-                        self._recording.append(chunk)
+                        room = int(self.RECORD_MAX_S * self.spec.sample_rate) - self._recording_len
+                        if room > 0:
+                            self._recording.append(chunk[:room])
+                            self._recording_len += min(room, len(chunk))
+                        if len(chunk) > room and not self._recording_full:
+                            self._recording_full = True  # (after: status() reads unlocked)
+                            log.warning(
+                                "recording reached %.0f s: not kept beyond", self.RECORD_MAX_S
+                            )
                     pipeline = self.pipeline
                 r = pipeline.step(chunk)
                 raw_blocks.append(r.raw)

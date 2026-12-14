@@ -1,5 +1,6 @@
-import { useState } from 'react'
-import { api, type Recording } from '../api'
+import { useEffect, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { api, isTake, type Recording } from '../api'
 import { AnalysisView } from '../components/AnalysisView'
 import { MakeProfileForm, NoiseProfileManager } from '../components/NoiseProfiles'
 import { LABELS } from '../lib/labels'
@@ -7,7 +8,22 @@ import { fmtDate, fmtS, useAction, useLoad } from '../lib/hooks'
 
 export function Data() {
   const [label, setLabel] = useState('')
-  const [selected, setSelected] = useState<Recording | null>(null)
+  const [selected, setSelectedState] = useState<Recording | null>(null)
+  // the open recording is in the URL (?rec=<id>), so the Takes page can link to a clip
+  const [params, setParams] = useSearchParams()
+  const recParam = params.get('rec')
+  const setSelected = (r: Recording | null) => {
+    setSelectedState(r)
+    if ((r?.id ?? null) !== recParam) setParams(r ? { rec: r.id } : {}, { replace: true })
+  }
+  useEffect(() => {
+    if (!recParam || selected?.id === recParam) return
+    api
+      .recording(recParam)
+      .then(setSelectedState)
+      .catch(() => setSelectedState(null))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recParam])
   const [pipeline, setPipeline] = useState<string>('')
   const recs = useLoad(() => api.recordings({ label }), [label])
   const stats = useLoad(() => api.recordingStats(), [])
@@ -98,6 +114,8 @@ export function Data() {
                   <td>{fmtDate(r.created)}</td>
                   <td>
                     <span className={`tag tag-${r.label}`}>{r.label}</span>
+                    {isTake(r) && <span className="tag" title="A take: many plucks, cut into clips on the Takes page"> take</span>}
+                    {r.parent_id && <span className="muted small" title={`cut from take ${r.parent_id}`}> ✂</span>}
                   </td>
                   <td>{tuneName(r.tune_id)}</td>
                   <td>{fmtS(r.duration)}</td>
@@ -163,6 +181,12 @@ export function Data() {
               />
             </label>
             {selected.label === 'silence' && <MakeProfileForm key={selected.id} {...noise} recording={selected} />}
+            {selected.parent_id && (
+              <div className="small">
+                Cut from take <Link to={`/takes/${selected.parent_id}`}>{selected.parent_id}</Link>
+                {selected.parent_offset != null && ` at ${selected.parent_offset.toFixed(2)} s`}.
+              </div>
+            )}
             <label>
               Analyse with{' '}
               <select value={pipeline} onChange={(e) => setPipeline(e.target.value)}>
@@ -172,7 +196,19 @@ export function Data() {
                 ))}
               </select>
             </label>
-            <AnalysisView recording={selected} pipeline={pipeline || undefined} />
+            {isTake(selected) ? (
+              <div className="card">
+                <div>
+                  This is a <b>take</b> ({fmtS(selected.duration)} of plucks). Its notes, corrections and the clips cut from it
+                  are on the Takes page.
+                </div>
+                <div>
+                  <Link to={`/takes/${selected.id}`}>Review this take →</Link>
+                </div>
+              </div>
+            ) : (
+              <AnalysisView recording={selected} pipeline={pipeline || undefined} />
+            )}
           </div>
         )}
       </div>
